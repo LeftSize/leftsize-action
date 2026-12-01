@@ -40,7 +40,10 @@ def test_rule_count() -> None:
     ('java8', True),
     ('python3.12', False),
     ('java17.al2023', False),
+    ('dotnet8', True),
+    ('ruby3.3', True),
     ('java8.al2', False),       # not yet inside the 6-month window
+    ('python3.11', False),      # deprecated 2027-06-30, outside the window until 2026-12-31
     ('provided.al2023', False),
 ])
 def test_lambda_runtime(runtime: str, expected: bool) -> None:
@@ -360,7 +363,9 @@ def bedrock(model_id: str, region: str = 'eu-west-1') -> Dict[str, Any]:
     ('meta.llama3-70b-instruct-v1:0', 'us-gov-west-1', '2027-05-09'),
     ('anthropic.claude-3-haiku-20240307-v1:0', 'ca-central-1', None),  # EOL before the rule shipped
     ('moonshotai.kimi-k2-thinking', 'us-east-1', '2027-03-30'),         # bedrock-mantle id
-    ('anthropic.claude-opus-4-5-20251101-v1:0', 'us-east-1', None),     # Active
+    ('anthropic.claude-opus-4-5-20251101-v1:0', 'us-east-1', '2027-05-23'),
+    ('anthropic.claude-opus-4-5-20251101-v1:0', 'me-central-1', '2027-05-23'),
+    ('anthropic.claude-opus-4-5-20251101-v1:0', 'us-gov-west-1', None),     # no EOL announced there
 ])
 def test_bedrock_end_of_life(model_id: str, region: str, expected: Any) -> None:
     manager = Policy(DOCS['leftsize-bedrock-model-end-of-life'], Config.empty(region=region)).resource_manager
