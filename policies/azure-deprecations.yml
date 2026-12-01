@@ -151,9 +151,9 @@ policies:
       version that is out of AKS community support, or whose support ends by
       March 31, 2027.
 
-      AKS release calendar (verified 2026-11-30, page updated 2026-10-21):
+      AKS release calendar (verified 2026-12-02, page updated 2026-10-21):
       - 1.33 and older: end of life (1.33 ended Jul 2026)
-      - 1.34: end of life Nov 30, 2026; platform support only until 1.38 GA
+      - 1.34: end of life Nov 30, 2026; platform support only until 1.38 GA (planned Feb 2027)
       - 1.35: end of life Mar 2027
       - 1.36 (EOL Jun 2027), 1.37 (EOL Oct 2027): supported
 
