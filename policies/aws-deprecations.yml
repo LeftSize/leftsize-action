@@ -19,7 +19,7 @@ policies:
   - name: leftsize-lambda-deprecated-runtime
     description: |
       Find Lambda functions on a runtime that is deprecated, or will be deprecated
-      within ~6 months (verified 2026-11-24).
+      within ~6 months (verified 2026-12-02).
 
       Lambda lifecycle: at the deprecation date AWS stops security patches and
       technical support. Later, Lambda blocks function create, then function update.
@@ -28,15 +28,14 @@ policies:
       You can always update a blocked function's configuration TO a supported runtime.
 
       Already deprecated:
-      - python3.10 (2026-10-31), provided.al2 (2026-07-31), nodejs20.x (2026-04-30), ruby3.2 (2026-03-31)
+      - dotnet8 (2026-11-10), python3.10 (2026-10-31), provided.al2 (2026-07-31), nodejs20.x (2026-04-30), ruby3.2 (2026-03-31)
       - python3.9 (2025-12-15), nodejs18.x (2025-09-01), dotnet6 (2024-12-20)
       - python3.8 (2024-10-14), nodejs16.x (2024-06-12)
       - java8, go1.x, provided (2024-01-08; create already blocked)
       - ruby2.7, nodejs14.x, python3.7 (Dec 2023; create already blocked)
       - older runtimes (create AND update already blocked)
 
-      Deprecating within ~6 months (checked 2026-10-31):
-      - dotnet8: 2026-11-10
+      Deprecating within ~6 months (checked 2026-12-02):
       - ruby3.3: 2027-03-31
       - nodejs22.x: 2027-05-30
 
@@ -50,7 +49,7 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-10'
+      review_by: '2026-12-31'
       review_note: 'After 2026-12-31: add python3.11, java11, java17 and java8.al2 (deprecated 2027-06-30)'
     filters:
       # Exact identifiers only (java17 must not match java17.al2023, etc.)
@@ -59,10 +58,10 @@ policies:
         op: in
         value:
           # Deprecating within ~6 months
-          - 'dotnet8'
           - 'ruby3.3'
           - 'nodejs22.x'
           # Deprecated; create blocked 2027-07-29, update blocked 2027-08-31
+          - 'dotnet8'
           - 'python3.10'
           - 'provided.al2'
           - 'nodejs20.x'
@@ -149,7 +148,7 @@ policies:
       End of standard support was 2025-11-07 for:
       - Elasticsearch 1.5, 2.3, 5.1-5.5, 6.0-6.7, 7.1-7.8
       - OpenSearch 1.0-1.2, 2.3-2.9
-      Their Extended Support was extended to 2027-11-07. From 2026-11-07 the Extended
+      Their Extended Support was extended to 2027-11-07. Since 2026-11-07 the Extended
       Support charge for these versions equals the instance cost (effectively doubling
       instance pricing; storage is not affected).
 
@@ -178,7 +177,8 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-07'
+      review_by: '2027-04-30'
+      review_note: 'Next dates 2027-11-07 (end of Extended Support for most flagged versions; end of standard support for ES 6.8/7.9/7.10, OS 1.3, 2.11-2.19). Check what-is.html for new dates.'
 
   # ========================================
   # ☸️ EKS KUBERNETES VERSION DEPRECATIONS
@@ -194,7 +194,7 @@ policies:
       - Extended support: $0.60 per cluster per hour (standard + $0.50)
       - Difference: $0.50/hour = ~$365 per cluster per month (730 h)
 
-      Amazon EKS release calendar (verified 2026-10-27, dates UTC):
+      Amazon EKS release calendar (verified 2026-12-02, dates UTC):
 
       | Version | End of standard support | End of extended support |
       |---------|-------------------------|-------------------------|
@@ -221,15 +221,16 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-26'
+      review_by: '2027-01-27'
+      review_note: 'Raise the version threshold to 1.35 (1.35 standard support ends 2027-03-27) and update templates; 1.32 extended support ends 2027-03-23'
     filters:
       # Skip clusters that are being deleted or failed to create
       - type: value
         key: 'status'
         op: not-in
         value: ['DELETING', 'FAILED']
-      # Kubernetes version <= 1.34: 1.31-1.33 are in extended support today,
-      # 1.34 enters extended support on 2026-12-02. Numeric version comparison,
+      # Kubernetes version <= 1.34: 1.32-1.34 are in extended support today
+      # (1.34 since 2026-12-02; 1.31 ended 2026-11-26). Numeric version comparison,
       # so anything older (e.g. 1.30, 1.9) also matches.
       - type: value
         key: 'version'
@@ -388,7 +389,7 @@ policies:
       Find RDS for PostgreSQL and Aurora PostgreSQL DB instances on PostgreSQL 14.
 
       PostgreSQL 14 timeline (RDS and Aurora):
-      - Community end of life: 2026-11-12 (RDS) / November 2026 (Aurora)
+      - Community end of life (passed): 2026-11-12 (RDS) / November 2026 (Aurora)
       - End of standard support: 2027-02-28
       - Extended Support year 1 pricing: 2027-03-01 (per vCPU-hour, automatic)
       - Extended Support year 3 pricing: 2029-03-01
@@ -415,7 +416,8 @@ policies:
       category: deprecation
       severity: medium
       tier: pro
-      review_by: '2026-11-01'
+      review_by: '2027-02-28'
+      review_note: 'PostgreSQL 14 enters paid Extended Support on 2027-03-01: retire or reword this rule and add 14 to leftsize-rds-outdated-version (regex ^1[234]\..*$)'
 
   # ========================================
   # 🦭 RDS FOR MARIADB END OF STANDARD SUPPORT
@@ -572,7 +574,7 @@ policies:
       - 1.1.1.0 and 1.2.0.0 - 1.2.1.2: end of life 2026-12-04 (upgrade to 1.3.0.0+)
       - 1.3.0.0 - 1.4.6.1: end of life 2027-03-06
       - 1.4.6.2 - 1.4.7.1: end of life 2027-06-03
-      - 1.4.8.0: end of life 2027-10-27 (1.4.8.1 and 1.5.0.0 have no date yet)
+      - 1.4.8.0: end of life 2027-10-27 (1.4.8.1, 1.5.0.0 and 1.5.0.1 have no date yet)
 
       At end of life you can no longer create clusters or instances on the version,
       and the engine is upgraded automatically during a maintenance window.
@@ -1321,7 +1323,8 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-12-01'
+      review_by: '2027-03-01'
+      review_note: 'PostgreSQL 14 (RDS + Aurora) billed from 2027-03-01: extend postgres regexes to ^1[234]\..*$, add table rows, coordinate with the postgres14 rule; PG12 year 3 pricing starts the same day; PG11 forced upgrade 2027-03-31'
 
   # HIGH: Bedrock models in use that reach end of life (requests then fail)
   - name: leftsize-bedrock-model-end-of-life
@@ -1343,7 +1346,7 @@ policies:
       models) aren't matched.
 
       The table follows AWS's model lifecycle page (Legacy and EOL models with an
-      announced EOL date from December 2026 on, checked 2026-11-13; ids of both the
+      announced EOL date from December 2026 on, checked 2026-12-02; ids of both the
       bedrock-runtime and bedrock-mantle endpoints). Dates differ per Region; a model
       can stay Active in Regions that aren't listed. Calls through an inference
       profile are counted in the Region that made them, while AWS may serve them
@@ -1370,6 +1373,7 @@ policies:
           - {id: anthropic.claude-sonnet-4-5-20250929-v1:0, regions: [af-south-1, ap-east-2, ap-northeast-1, ap-northeast-2, ap-northeast-3, ap-south-1, ap-south-2, ap-southeast-1, ap-southeast-2, ap-southeast-3, ap-southeast-4, ap-southeast-5, ap-southeast-6, ap-southeast-7, ca-central-1, ca-west-1, eu-central-1, eu-central-2, eu-north-1, eu-south-1, eu-south-2, eu-west-1, eu-west-2, eu-west-3, il-central-1, mx-central-1, sa-east-1, us-east-1, us-east-2, us-west-1, us-west-2], eol: '2027-04-08', legacy: '2026-10-08', extended_access: '2027-01-08'}
           - {id: anthropic.claude-sonnet-4-5-20250929-v1:0, regions: [us-gov-east-1, us-gov-west-1], eol: '2027-04-27', legacy: '2026-10-27', extended_access: '2027-01-27'}
           - {id: anthropic.claude-opus-4-1-20250805-v1:0, regions: [us-east-1, us-east-2, us-west-2], eol: '2027-01-08', legacy: '2026-07-08', extended_access: '2026-10-08'}
+          - {id: anthropic.claude-opus-4-5-20251101-v1:0, regions: [af-south-1, ap-east-2, ap-northeast-1, ap-northeast-2, ap-northeast-3, ap-south-1, ap-south-2, ap-southeast-1, ap-southeast-2, ap-southeast-3, ap-southeast-4, ap-southeast-5, ap-southeast-6, ap-southeast-7, ca-central-1, ca-west-1, eu-central-1, eu-central-2, eu-north-1, eu-south-1, eu-south-2, eu-west-1, eu-west-2, eu-west-3, il-central-1, me-central-1, me-south-1, mx-central-1, sa-east-1, us-east-1, us-east-2, us-west-1, us-west-2], eol: '2027-05-23', legacy: '2026-11-23', extended_access: '2027-02-23'}
           - {id: deepseek.r1-v1:0, regions: [us-east-1, us-east-2, us-west-2], eol: '2027-03-30', legacy: '2026-09-30'}
           - {id: deepseek.v3-v1:0, regions: [ap-northeast-1, ap-south-1, ap-southeast-2, ap-southeast-3, eu-north-1, eu-west-2, us-east-2, us-west-2], eol: '2027-03-30', legacy: '2026-09-30'}
           - {id: deepseek.v3.1, regions: [ap-northeast-1, ap-south-1, ap-southeast-2, ap-southeast-3, eu-north-1, eu-west-2, us-east-2, us-west-2], eol: '2027-03-30', legacy: '2026-09-30'}

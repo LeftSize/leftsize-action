@@ -577,9 +577,10 @@ policies:
         to GPv2, which "may result in higher billing costs" (transaction pricing
         differs). The GPv1 overview only says "October 2026"; the upgrade page and
         the legacy Blob Storage page give October 13, 2026.
-      - Since retirement (checked 2026-10-27): GPv2 pricing applies from November
-        2026; Microsoft converts remaining accounts in waves from early November
-        2026 into Q1 2027. Converted accounts become StorageV2 and stop matching.
+      - Since retirement (checked 2026-12-02; Learn pages unchanged since 2026-10-13):
+        GPv2 pricing applies from November 2026; Microsoft converts remaining accounts
+        in waves from early November 2026 into Q1 2027. Converted accounts become
+        StorageV2 and stop matching.
 
       The upgrade to GPv2 is in place, has no downtime, can't be undone, and
       defaults the account access tier to Hot unless you set it.
@@ -616,7 +617,7 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-01'
+      review_by: '2027-03-31'
 
   # ========================================
   # 🖥️ VM SIZE RETIREMENTS (2027-2029)
@@ -1051,11 +1052,12 @@ policies:
   - name: leftsize-functions-dotnet-inprocess-end-of-support
     description: |
       Detect Linux function apps that run C# on the .NET in-process model.
-      Support for the in-process model ends on November 10, 2026. Migrate to the isolated worker model.
+      Support for the in-process model ended on November 10, 2026. Migrate to the isolated worker model.
 
       Timeline:
       - .NET 8 is the last (and only) .NET version supported by the in-process model
-      - November 10, 2026: END OF SUPPORT - in-process model (and .NET 8) no longer supported
+      - November 10, 2026: END OF SUPPORT (passed) - in-process model (and .NET 8) no longer supported;
+        apps keep running but get no security or feature updates (Azure update, checked 2026-12-02)
       - Flex Consumption does not support the in-process model at all
 
       Detection (Linux only):
@@ -1074,7 +1076,7 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-10'
+      review_by: '2027-04-30'
 
     filters:
       # Function apps only (kind is e.g. "functionapp,linux")
@@ -1102,15 +1104,19 @@ policies:
   - name: leftsize-functions-linux-language-end-of-support
     description: |
       Detect Linux function apps whose language stack version is out of support or reaches
-      end of support on or before November 10, 2026 (per the Azure Functions supported-languages table,
-      checked 2026-10-27).
+      end of support on or before April 30, 2027 (per the Azure Functions supported-languages table,
+      checked 2026-12-02, page updated 2026-11-24).
 
       Covered stack versions (linuxFxVersion, case-insensitive):
-      - DOTNET-ISOLATED|6.0, 7.0 (ended 2024), 8.0 and 9.0 (end of support November 10, 2026)
+      - DOTNET-ISOLATED|6.0, 7.0 (ended 2024), 8.0 and 9.0 (ended November 10, 2026)
       - PYTHON|3.6 - 3.10 (ended; 3.10 ended October 2026)
-      - POWERSHELL|7.0, 7.2 (ended), 7.4 (end of support November 10, 2026)
-      - NODE|20 and older (Node.js 20 end of support April 30, 2026; only 22 and 24 are listed as supported)
-      Not covered: Java (8/11/17 supported until September 2027), Node.js 22 (April 30, 2027).
+      - POWERSHELL|7.0, 7.2 (ended), 7.4 (ended November 10, 2026)
+      - NODE|22 and older (Node.js 20 ended April 30, 2026; Node.js 22 ends April 30, 2027 and is the
+        last Node.js version on Linux Consumption; Node.js 24 is supported until April 30, 2028)
+      Not covered yet: Java 8, 11 and 17 (end of support September 1, 2027 per Azure update 568586;
+      Learn lists "September 2027"; Microsoft recommends Java 25; Java 21 is GA until September 2028 and
+      is the last Java version on Linux Consumption). Add JAVA|8/11/17 from 2027-03-01 (6-month window).
+      Python 3.11 (October 2027) is not covered yet either.
       The .NET in-process model (DOTNET|x) is covered by leftsize-functions-dotnet-inprocess-end-of-support.
 
       Apps keep running after end of support but get no security patches or support.
@@ -1130,7 +1136,8 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-11-10'
+      review_by: '2027-03-01'
+      review_note: 'Add Java 8/11/17 (end of support 2027-09-01, Azure update 568586): regex java\|(8|11|17), tests, templates'
 
     filters:
       - type: value
@@ -1151,7 +1158,7 @@ policies:
         key: 'linuxFxVersion'
         op: regex
         # optional third segment = managed Linux image version, e.g. "Python|3.11|2.0"
-        value: '^(dotnet-isolated\|[6-9]\.0|python\|3\.([6-9]|10)|powershell\|7\.[0-4]|node\|([0-9]|1[0-9]|20))(\|[0-9.]+)?$'
+        value: '^(dotnet-isolated\|[6-9]\.0|python\|3\.([6-9]|10)|powershell\|7\.[0-4]|node\|([0-9]|1[0-9]|2[0-2]))(\|[0-9.]+)?$'
 
   # ========================================
   # 🤖 AZURE AI SERVICES (COGNITIVE SERVICES) RETIREMENTS

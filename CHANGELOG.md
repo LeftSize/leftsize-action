@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **AWS:** `leftsize-bedrock-model-end-of-life` also flags Claude Opus 4.5 (`anthropic.claude-opus-4-5-20251101-v1:0`, 33 Regions): Legacy since November 23, 2026, end of life May 23, 2027.
+- **Azure:** `leftsize-functions-linux-language-end-of-support` now also flags Node.js 22 (end of support April 30, 2027; the last Node.js version on Linux Consumption). The description records the end of support for Java 8, 11 and 17 on September 1, 2027; Java is added to the rule closer to that date.
+- **Rule dates reviewed (December 2, 2026):** dates that have passed are now described in the past tense and each rule has a new review date. Flagged versions are unchanged. This covers Lambda runtimes (`dotnet8` deprecated November 10, 2026), EKS (1.34 in extended support since December 2, 2026), OpenSearch (Extended Support charge equal to the instance cost since November 7, 2026), RDS PostgreSQL 14, RDS outdated versions (Aurora MySQL 2 year 3 pricing since December 1, 2026), Neptune (1.5.0.1 has no end-of-life date), Functions .NET in-process (support ended November 10, 2026) and legacy storage accounts.
 - **AWS:** `leftsize-lambda-deprecated-runtime`: `nodejs22.x` is deprecated on 2027-05-30, not 2027-04-30 (the date on AWS's Lambda runtimes page changed). Block create and block update dates are unchanged.
 - **Azure:** `leftsize-azure-openai-model-retirement`: fine-tuned `gpt-4.1-nano` `2025-04-14` deployments retire on 2028-04-13, not 2027-10-14 (Azure OpenAI model retirements page).
 - **Cloudflare:** `leftsize-cloudflare-workers-ai-deprecated-model` description: removed models fail with HTTP 410 Gone (5028) per Cloudflare's changelog, but its reminder email says 404 `model_not_found`; both are named. Adds that the suggested LLM replacements return OpenAI-style results and that Gemma 4 reasons by default.
