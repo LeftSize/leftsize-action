@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.37] - 2026-12-02
+
 ### Changed
 - **AWS:** `leftsize-bedrock-model-end-of-life` also flags Claude Opus 4.5 (`anthropic.claude-opus-4-5-20251101-v1:0`, 33 Regions): Legacy since November 23, 2026, end of life May 23, 2027.
 - **Azure:** `leftsize-functions-linux-language-end-of-support` now also flags Node.js 22 (end of support April 30, 2027; the last Node.js version on Linux Consumption). The description records the end of support for Java 8, 11 and 17 on September 1, 2027; Java is added to the rule closer to that date.
