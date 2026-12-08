@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Dependencies: `click` 8.3.0 → 8.3.3 (CVE-2026-7246, flagged high by Aikido). `c7n-azure` 0.7.47 pins `click==8.3.0`, so this also moves `c7n` 0.9.48 → 0.9.51, `c7n-azure` 0.7.47 → 0.7.50, `azure-identity` 1.25.1 → 1.25.3 and `requests` 2.32.5 → 2.33.1.
+
 ## [1.0.37] - 2026-12-02
 
 ### Changed
