@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **AWS:** `leftsize-neptune-engine-end-of-life` reviewed (December 8, 2026): Neptune 1.1.1.0 and 1.2.0.0 - 1.2.1.2 reached end of life on December 4, 2026, and the description now says so (AWS upgrades them automatically in a maintenance window). The other dates on AWS's engine releases page are unchanged (1.3.0.0 - 1.4.6.1 March 6, 2027; 1.4.6.2 - 1.4.7.1 June 3, 2027; 1.4.8.0 October 27, 2027). Flagged versions and severity don't change. Next review: March 6, 2027.
+
 ## [1.0.37] - 2026-12-02
 
 ### Changed
