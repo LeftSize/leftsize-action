@@ -273,7 +273,11 @@ def test_rds_outdated(db: Dict[str, Any], expected: bool) -> None:
     ('leftsize-rds-custom-oracle-end-of-support', rds('oracle-ee', '19.0.0.0.ru-2024-10.rur-2024-10.r1'), False),
     ('leftsize-docdb-36-extended-support', rds('docdb', '3.6.0'), True),
     ('leftsize-docdb-36-extended-support', rds('docdb', '5.0.0'), False),
+    ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.1.1.0'), True),    # end of life 2026-12-04, not yet upgraded
+    ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.1.0.0'), False),   # end of life 2025-03-15, already force-upgraded
+    ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.2.0.0'), True),
     ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.2.1.2'), True),
+    ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.3.0.0'), True),
     ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.4.6.1'), True),
     ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.4.6.2'), True),
     ('leftsize-neptune-engine-end-of-life', rds('neptune', '1.4.6.3'), True),

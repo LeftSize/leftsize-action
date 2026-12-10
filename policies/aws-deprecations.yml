@@ -569,15 +569,18 @@ policies:
 
   - name: leftsize-neptune-engine-end-of-life
     description: |
-      Find Amazon Neptune DB instances on engine versions with an announced end of life.
+      Find Amazon Neptune DB instances on engine versions that have reached, or have an
+      announced, end of life.
 
-      - 1.1.1.0 and 1.2.0.0 - 1.2.1.2: end of life 2026-12-04 (upgrade to 1.3.0.0+)
+      - 1.1.1.0 and 1.2.0.0 - 1.2.1.2: reached end of life on 2026-12-04 (upgrade to
+        1.3.0.0+); AWS upgrades them automatically in a maintenance window
       - 1.3.0.0 - 1.4.6.1: end of life 2027-03-06
       - 1.4.6.2 - 1.4.7.1: end of life 2027-06-03
       - 1.4.8.0: end of life 2027-10-27 (1.4.8.1, 1.5.0.0 and 1.5.0.1 have no date yet)
 
-      At end of life you can no longer create clusters or instances on the version,
-      and the engine is upgraded automatically during a maintenance window.
+      At end of life you can no longer create clusters or instances on the version
+      (autoscaling can't either), and the engine is upgraded automatically during a
+      maintenance window (AWS's end-of-life notice names the target version).
       Neptune instances are returned by the RDS DescribeDBInstances API (Engine = neptune).
 
       Reference: https://docs.aws.amazon.com/neptune/latest/userguide/engine-releases.html
@@ -598,7 +601,8 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-12-04'
+      review_by: '2027-03-06'
+      review_note: '1.3.0.0 - 1.4.6.1 reach end of life on 2027-03-06: reword them as past; next date 2027-06-03 (1.4.6.2 - 1.4.7.1). Check engine-releases.html for dates on 1.4.8.1 / 1.5.x.'
 
   # ========================================
   # 🗄️ ELASTICACHE REDIS OSS 6 END OF STANDARD SUPPORT
