@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.39] - 2026-12-14
+
 ### Added
 - **Cloudflare:** `leftsize-cloudflare-r2-cold-standard-storage` finds R2 buckets with at least 500 GB in Standard storage whose Standard objects were barely read in the last 30 days (bytes retrieved at most a quarter of the stored size). Cloudflare raises Standard storage from $0.015 to $0.0185 per GB-month (January 1, 2027 for new pay-as-you-go subscriptions, March 15, 2027 for existing ones, at renewal for contracts); Infrequent Access stays $0.01. Buckets younger than 30 days, buckets already moved to Infrequent Access by a bucket-wide lifecycle rule and buckets whose objects expire within 30 days are skipped. Storage and reads come from GraphQL Analytics (Account Analytics Read, already in the documented token permissions); an account whose analytics can't be read is skipped. Findings carry `standardStorageGB`, `standardReadGB` and `readDays` for the savings estimate.
 
