@@ -471,7 +471,7 @@ def test_r2_no_multipart_abort(cloudflare) -> None:
     assert all(b['leftsize']['multipartAbortDays'] is None for b in found)
 
 
-GiB = 1024 ** 3
+GB = 1000 ** 3  # R2 bills decimal GB
 
 
 def r2_usage(stored_gb: Dict[str, Any], read_gb: Dict[str, float]):
@@ -482,10 +482,10 @@ def r2_usage(stored_gb: Dict[str, Any], read_gb: Dict[str, float]):
         for bucket, value in stored_gb.items():
             for cls, gb in (value if isinstance(value, dict) else {'Standard': value}).items():
                 for day, factor in (('2026-12-13', 1), ('2026-12-12', 3)):
-                    storage.append({'max': {'payloadSize': int(gb * GiB), 'metadataSize': 0, 'objectCount': 7},
+                    storage.append({'max': {'payloadSize': int(gb * GB), 'metadataSize': 0, 'objectCount': 7},
                                     'dimensions': {'bucketName': bucket, 'storageClass': cls, 'date': day}})
                     storage[-1]['max']['payloadSize'] *= factor
-        reads = [{'sum': {'responseBytes': int(gb * GiB) // 2}, 'dimensions': {'bucketName': b, 'storageClass': 'Standard'}}
+        reads = [{'sum': {'responseBytes': int(gb * GB) // 2}, 'dimensions': {'bucketName': b, 'storageClass': 'Standard'}}
                  for b, gb in read_gb.items() for _ in range(2)]
         return {'viewer': {'accounts': [{'storage': storage, 'reads': reads}]}}
     return answer
@@ -503,12 +503,14 @@ def test_r2_cold_standard_storage(cloudflare, tmp_path: Path) -> None:
         'cold-deleted-soon': {'lifecycle': {'rules': [{'id': 'd', 'enabled': True, 'conditions': {'prefix': ''},
                                                        'deleteObjectsTransition': {'condition': {
                                                            'type': 'Date', 'date': (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()}}}]}},
+        'cold-expiring-at-30': {'lifecycle': {'rules': [{'id': 'e', 'enabled': True, 'conditions': {'prefix': ''},
+                                                         'deleteObjectsTransition': {'condition': {'type': 'Age', 'maxAge': 30 * 86400}}}]}},
         'hot': {}, 'small': {}, 'mostly-ia': {}, 'moved': {}, 'new': {},
     })
     routes[f'/accounts/{ACCOUNT}/r2/buckets']['result']['buckets'][-1]['creation_date'] = (
         datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
     usage = r2_usage(
-        {'cold': 600, 'cold-prefix-rule': 800, 'cold-moving': 900, 'cold-expiring': 900, 'cold-deleted-soon': 900,
+        {'cold': 600, 'cold-prefix-rule': 800, 'cold-moving': 900, 'cold-expiring': 900, 'cold-deleted-soon': 900, 'cold-expiring-at-30': 900,
          'hot': 1000, 'small': 200, 'mostly-ia': {'STANDARD': 300, 'STANDARD_IA': 5000}, 'new': 900},
         {'cold': 100, 'cold-prefix-rule': 0, 'hot': 400})
 
@@ -516,9 +518,9 @@ def test_r2_cold_standard_storage(cloudflare, tmp_path: Path) -> None:
         # 'moved': 900 GB in Standard two days ago; on the latest day only Infrequent Access has a row
         data = usage(variables)
         data['viewer']['accounts'][0]['storage'] += [
-            {'max': {'payloadSize': 900 * GiB, 'metadataSize': 0, 'objectCount': 7},
+            {'max': {'payloadSize': 900 * GB, 'metadataSize': 0, 'objectCount': 7},
              'dimensions': {'bucketName': 'moved', 'storageClass': 'Standard', 'date': '2026-12-12'}},
-            {'max': {'payloadSize': 900 * GiB, 'metadataSize': 0, 'objectCount': 7},
+            {'max': {'payloadSize': 900 * GB, 'metadataSize': 0, 'objectCount': 7},
              'dimensions': {'bucketName': 'moved', 'storageClass': 'InfrequentAccess', 'date': '2026-12-13'}}]
         return data
     routes['/graphql'] = with_moved

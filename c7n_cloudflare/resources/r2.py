@@ -18,7 +18,8 @@ from ..query import AccountResourceManager, DetailFilter, TypeInfo
 
 log = logging.getLogger("custodian.cloudflare")
 
-GB = 1024 ** 3
+# R2 bills decimal GB (10^9 bytes)
+GB = 1000 ** 3
 
 
 @resources.register("r2-bucket")
@@ -155,7 +156,7 @@ class ColdStandardStorageFilter(Filter):
 
     Skipped: buckets younger than 30 days (no full read history), buckets with an enabled
     bucket-wide lifecycle rule that already moves objects to Infrequent Access, and
-    buckets whose objects a bucket-wide rule deletes within 30 days (Infrequent Access
+    buckets whose objects a bucket-wide rule deletes within 30 days or at 30 days (Infrequent Access
     bills at least 30 days). Accounts whose analytics can't be read are skipped, not
     treated as unread.
 
@@ -267,11 +268,11 @@ class ColdStandardStorageFilter(Filter):
 
 
 def deletes_within(condition: Optional[Dict[str, Any]], days: int) -> bool:
-    """Whether a deletion condition removes objects within `days`: an age below it, or a date
-    less than `days` from now."""
+    """Whether a deletion condition removes objects within `days`: an age up to it, or a date
+    at most `days` from now (a 30-day transition would then coincide with deletion)."""
     age = age_days(condition)
     if age is not None:
-        return age < days
+        return age <= days
     date = (condition or {}).get("date")
     if (condition or {}).get("type") != "Date" or not date:
         return False
@@ -281,7 +282,7 @@ def deletes_within(condition: Optional[Dict[str, Any]], days: int) -> bool:
         return False
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
-    return when < datetime.now(timezone.utc) + timedelta(days=days)
+    return when <= datetime.now(timezone.utc) + timedelta(days=days)
 
 
 def storage_class(value: Optional[str]) -> str:
