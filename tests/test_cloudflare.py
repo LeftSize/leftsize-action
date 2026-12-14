@@ -58,6 +58,8 @@ class FakeHttp:
         answer = self.routes.get(path)
         if callable(answer):
             answer = answer((json or {}).get('variables') or {})
+        if isinstance(answer, FakeResponse):
+            return answer
         return FakeResponse(200, {'data': answer, 'errors': None})
 
     def get(self, url: str, params: Optional[Dict[str, Any]] = None, timeout: int = 0) -> FakeResponse:
@@ -467,6 +469,106 @@ def test_r2_no_multipart_abort(cloudflare) -> None:
     found = run_policy('leftsize-cloudflare-r2-no-multipart-abort')
     assert sorted(b['name'] for b in found) == ['disabled', 'no-rules', 'prefix-only']
     assert all(b['leftsize']['multipartAbortDays'] is None for b in found)
+
+
+GB = 1000 ** 3  # R2 bills decimal GB
+
+
+def r2_usage(stored_gb: Dict[str, Any], read_gb: Dict[str, float]):
+    """GraphQL answer: stored_gb[bucket] is GB in Standard, or {class: GB}; two days of samples, the
+    older one larger so only the latest day may count. read_gb[bucket] is GB read from Standard."""
+    def answer(variables: Dict[str, Any]) -> Dict[str, Any]:
+        storage = []
+        for bucket, value in stored_gb.items():
+            for cls, gb in (value if isinstance(value, dict) else {'Standard': value}).items():
+                for day, factor in (('2026-12-13', 1), ('2026-12-12', 3)):
+                    storage.append({'max': {'payloadSize': int(gb * GB), 'metadataSize': 0, 'objectCount': 7},
+                                    'dimensions': {'bucketName': bucket, 'storageClass': cls, 'date': day}})
+                    storage[-1]['max']['payloadSize'] *= factor
+        reads = [{'sum': {'responseBytes': int(gb * GB) // 2}, 'dimensions': {'bucketName': b, 'storageClass': 'Standard'}}
+                 for b, gb in read_gb.items() for _ in range(2)]
+        return {'viewer': {'accounts': [{'storage': storage, 'reads': reads}]}}
+    return answer
+
+
+def test_r2_cold_standard_storage(cloudflare, tmp_path: Path) -> None:
+    ia = {'id': 'ia', 'enabled': True, 'conditions': {'prefix': ''},
+          'storageClassTransitions': [{'condition': {'type': 'Age', 'maxAge': 2592000}, 'storageClass': 'InfrequentAccess'}]}
+    routes = r2_routes({
+        'cold': {'lifecycle': {'rules': []}},
+        'cold-prefix-rule': {'lifecycle': {'rules': [{**ia, 'conditions': {'prefix': 'logs/'}}]}},
+        'cold-moving': {'lifecycle': {'rules': [ia]}},
+        'cold-expiring': {'lifecycle': {'rules': [{'id': 'e', 'enabled': True, 'conditions': {'prefix': ''},
+                                                   'deleteObjectsTransition': {'condition': {'type': 'Age', 'maxAge': 7 * 86400}}}]}},
+        'cold-deleted-soon': {'lifecycle': {'rules': [{'id': 'd', 'enabled': True, 'conditions': {'prefix': ''},
+                                                       'deleteObjectsTransition': {'condition': {
+                                                           'type': 'Date', 'date': (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()}}}]}},
+        'cold-expiring-at-30': {'lifecycle': {'rules': [{'id': 'e', 'enabled': True, 'conditions': {'prefix': ''},
+                                                         'deleteObjectsTransition': {'condition': {'type': 'Age', 'maxAge': 30 * 86400}}}]}},
+        'hot': {}, 'small': {}, 'mostly-ia': {}, 'moved': {}, 'new': {},
+    })
+    routes[f'/accounts/{ACCOUNT}/r2/buckets']['result']['buckets'][-1]['creation_date'] = (
+        datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
+    usage = r2_usage(
+        {'cold': 600, 'cold-prefix-rule': 800, 'cold-moving': 900, 'cold-expiring': 900, 'cold-deleted-soon': 900, 'cold-expiring-at-30': 900,
+         'hot': 1000, 'small': 200, 'mostly-ia': {'STANDARD': 300, 'STANDARD_IA': 5000}, 'new': 900},
+        {'cold': 100, 'cold-prefix-rule': 0, 'hot': 400})
+
+    def with_moved(variables: Dict[str, Any]) -> Dict[str, Any]:
+        # 'moved': 900 GB in Standard two days ago; on the latest day only Infrequent Access has a row
+        data = usage(variables)
+        data['viewer']['accounts'][0]['storage'] += [
+            {'max': {'payloadSize': 900 * GB, 'metadataSize': 0, 'objectCount': 7},
+             'dimensions': {'bucketName': 'moved', 'storageClass': 'Standard', 'date': '2026-12-12'}},
+            {'max': {'payloadSize': 900 * GB, 'metadataSize': 0, 'objectCount': 7},
+             'dimensions': {'bucketName': 'moved', 'storageClass': 'InfrequentAccess', 'date': '2026-12-13'}}]
+        return data
+    routes['/graphql'] = with_moved
+    fake = cloudflare(routes)
+    found = run_policy('leftsize-cloudflare-r2-cold-standard-storage', output_dir=str(tmp_path))
+    assert sorted(b['name'] for b in found) == ['cold', 'cold-prefix-rule']
+    cold = next(b for b in found if b['name'] == 'cold')['leftsize']
+    assert (cold['standardStorageGB'], cold['standardReadGB'], cold['readDays'], cold['prefixTransitionRules'],
+            cold['lifecycleRuleCount']) == (600.0, 100.0, 30, 0, 0)
+    graphql = [v for p, v in fake.calls if p == '/graphql']
+    assert len(graphql) == 1
+    end = date.fromisoformat(graphql[0]['end'])
+    assert (end - date.fromisoformat(graphql[0]['readStart'])).days == 30  # 31 dates, the Analytics maximum
+    findings = run.parse_custodian_output(str(tmp_path), {'cloud_provider': 'cloudflare'})
+    meta = next(f['metadata'] for f in findings if f['resourceName'].endswith('cold'))
+    assert (meta['standardStorageGB'], meta['standardReadGB'], meta['readDays']) == (600.0, 100.0, 30)
+
+
+def test_r2_cold_standard_storage_skips_unreadable_account(cloudflare) -> None:
+    other = 'f' * 32
+    routes = r2_routes({'cold': {'lifecycle': {'rules': []}}})
+    routes['/accounts'] = [{'id': ACCOUNT}, {'id': other}]
+    routes[f'/accounts/{other}/r2/buckets'] = {'result': {'buckets': [
+        {'name': 'elsewhere', 'creation_date': '2025-01-01T00:00:00Z'}]}, 'result_info': {'cursor': ''}}
+    usage = r2_usage({'cold': 600, 'elsewhere': 600}, {})
+    denied = FakeResponse(403, {'success': False, 'errors': [{'code': 10000, 'message': 'Authentication error'}]})
+    routes['/graphql'] = lambda v: denied if v['accountTag'] == other else usage(v)
+    cloudflare(routes)
+    # Unreadable analytics are not zero reads: the other account's bucket isn't reported
+    assert [b['name'] for b in run_policy('leftsize-cloudflare-r2-cold-standard-storage')] == ['cold']
+
+
+def test_r2_cold_standard_storage_refuses_cut_off_lists(cloudflare) -> None:
+    from c7n_cloudflare.resources import r2
+    routes = r2_routes({'cold': {'lifecycle': {'rules': []}}})
+    usage = r2_usage({'cold': 600}, {})
+
+    def full_page(variables: Dict[str, Any]) -> Dict[str, Any]:
+        data = usage(variables)
+        data['viewer']['accounts'][0]['reads'] = [
+            {'sum': {'responseBytes': 1}, 'dimensions': {'bucketName': f'b{i}', 'storageClass': 'Standard'}}
+            for i in range(r2.ROW_LIMIT)]
+        return data
+    routes['/graphql'] = full_page
+    cloudflare(routes)
+    # One account: the error surfaces instead of reporting 'cold' from an incomplete reads list
+    with pytest.raises(cf_client.CloudflareError):
+        run_policy('leftsize-cloudflare-r2-cold-standard-storage')
 
 
 # ---------- account, certificates, Worker hygiene ----------

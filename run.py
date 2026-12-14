@@ -2529,7 +2529,14 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
                              'devUrl': ['c7n:details.domains/managed.domain'],
                              'corsOrigins': ['c7n:details.cors.rules[].allowed.origins[]'],
                              'corsMethods': ['c7n:details.cors.rules[].allowed.methods[]'],
-                             'lifecycleRuleCount': ['leftsize.lifecycleRuleCount']},
+                             'lifecycleRuleCount': ['leftsize.lifecycleRuleCount'],
+                             'standardStorageBytes': ['leftsize.standardStorageBytes'],
+                             'standardStorageGB': ['leftsize.standardStorageGB'],
+                             'standardObjectCount': ['leftsize.standardObjectCount'],
+                             'infrequentAccessStorageGB': ['leftsize.infrequentAccessStorageGB'],
+                             'standardReadGB': ['leftsize.standardReadGB'],
+                             'readDays': ['leftsize.readDays'],
+                             'prefixTransitionRules': ['leftsize.prefixTransitionRules']},
 }
 
 
