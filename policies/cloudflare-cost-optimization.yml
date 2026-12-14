@@ -114,6 +114,47 @@ policies:
       severity: low
       tier: free
 
+  - name: leftsize-cloudflare-r2-cold-standard-storage
+    description: |
+      Find R2 buckets with at least 500 GB in Standard storage whose Standard
+      objects were barely read in the last 30 days (bytes retrieved at most a
+      quarter of the stored size), and no lifecycle rule that moves the whole
+      bucket to Infrequent Access.
+
+      Cloudflare raises R2 Standard storage from $0.015 to $0.0185 per
+      GB-month: from January 1, 2027 for pay-as-you-go subscriptions started
+      on or after that date, from March 15, 2027 for existing ones, at
+      renewal for contracts. Infrequent Access stays $0.01 per GB-month, plus
+      $0.01 per GB read, a 30-day minimum storage duration and higher
+      operation prices. For data that is rarely read, it is the cheaper
+      class: about $0.0085 per GB-month less than the new Standard price.
+
+      Skipped: buckets younger than 30 days, buckets whose objects a
+      bucket-wide rule deletes within 30 days, and accounts whose analytics
+      can't be read. Storage and reads come from GraphQL Analytics
+      (r2StorageAdaptiveGroups, r2OperationsAdaptiveGroups; Account
+      Analytics Read).
+
+      Fix: add a lifecycle rule that moves objects to Infrequent Access
+      after 30 days (or for the cold prefixes only), or delete data that is
+      no longer needed.
+
+      References:
+      - https://developers.cloudflare.com/r2/pricing/
+      - https://developers.cloudflare.com/r2/buckets/storage-classes/
+      - https://developers.cloudflare.com/r2/buckets/object-lifecycles/
+    resource: cloudflare.r2-bucket
+    filters:
+      - type: cold-standard-storage
+        min_gb: 500
+        max_read_ratio: 0.25
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+      review_by: '2027-03-15'
+      review_note: 'Standard storage is $0.0185/GB-month for existing pay-as-you-go subscriptions from 2027-03-15: describe the increase in the past tense here and in the templates.'
+
   - name: leftsize-cloudflare-zero-trust-inactive-seat
     description: |
       Find Zero Trust users who hold a seat (Access or Gateway) but haven't
