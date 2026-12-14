@@ -139,8 +139,10 @@ query ($accountTag: string!, $storageStart: Date!, $readStart: Date!, $end: Date
 }
 """
 
-# GraphQL Analytics allows at most 31 days per query
+# GraphQL Analytics allows at most 31 days per query (READ_DAYS full days plus today)
 READ_DAYS = 30
+# Rows per dataset in STORAGE_QUERY; a full page means the list may be cut off
+ROW_LIMIT = 10000
 # Storage is sampled during the day; the latest day with a sample counts
 STORAGE_DAYS = 3
 
@@ -181,22 +183,29 @@ class ColdStandardStorageFilter(Filter):
         data = session.graphql(STORAGE_QUERY, {
             "accountTag": account_id, "end": end.isoformat(),
             "storageStart": (end - timedelta(days=STORAGE_DAYS)).isoformat(),
-            # Both bounds are inclusive: READ_DAYS dates up to and including today
-            "readStart": (end - timedelta(days=READ_DAYS - 1)).isoformat()})
-        storage: Dict[str, Dict[str, Any]] = {}
+            # Both bounds are inclusive and today is still running: READ_DAYS full days plus
+            # today so far (31 dates, the most Analytics allows), like the Workers `invocations` filter
+            "readStart": (end - timedelta(days=READ_DAYS)).isoformat()})
+        # Per bucket: the latest day with a storage sample, and per class its bytes and objects
+        # that day. A class without a row on the bucket's latest day counts as empty (moved away).
+        latest: Dict[str, str] = {}
+        samples: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
         reads: Dict[str, Dict[str, int]] = {}
         for account in (data.get("viewer") or {}).get("accounts") or []:
+            for dataset in ("storage", "reads"):
+                if len(account.get(dataset) or []) >= ROW_LIMIT:
+                    # A cut-off list would turn missing buckets into unread ones
+                    raise CloudflareError("/graphql", 200, [{"message": f"R2 {dataset} analytics hit the "
+                                                             f"{ROW_LIMIT}-row limit for account {account_id}"}])
             for row in account.get("storage") or []:
                 dims = row.get("dimensions") or {}
-                name, cls, day = dims.get("bucketName"), storage_class(dims.get("storageClass")), dims.get("date")
+                name, cls, day = dims.get("bucketName"), storage_class(dims.get("storageClass")), dims.get("date") or ""
                 if not name:
                     continue
-                current = storage.setdefault(name, {}).get(cls)
-                if current and current["date"] >= (day or ""):
-                    continue
+                latest[name] = max(latest.get(name, ""), day)
                 peak = row.get("max") or {}
-                storage[name][cls] = {
-                    "date": day or "", "objects": int(peak.get("objectCount") or 0),
+                samples.setdefault((name, day), {})[cls] = {
+                    "objects": int(peak.get("objectCount") or 0),
                     "bytes": int(peak.get("payloadSize") or 0) + int(peak.get("metadataSize") or 0)}
             for row in account.get("reads") or []:
                 dims = row.get("dimensions") or {}
@@ -204,6 +213,7 @@ class ColdStandardStorageFilter(Filter):
                 if name:
                     per_class = reads.setdefault(name, {})
                     per_class[cls] = per_class.get(cls, 0) + int((row.get("sum") or {}).get("responseBytes") or 0)
+        storage = {name: samples.get((name, day), {}) for name, day in latest.items()}
         return storage, reads
 
     def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
@@ -237,9 +247,9 @@ class ColdStandardStorageFilter(Filter):
             transitions = [rule for rule in rules if rule.get("enabled") and rule.get("storageClassTransitions")]
             if any(bucket_wide(rule) for rule in transitions):
                 continue
-            expiry = [age_days((rule.get("deleteObjectsTransition") or {}).get("condition"))
-                      for rule in rules if bucket_wide(rule) and rule.get("deleteObjectsTransition")]
-            if any(days is not None and days < READ_DAYS for days in expiry):
+            deletions = [(rule.get("deleteObjectsTransition") or {}).get("condition")
+                         for rule in rules if bucket_wide(rule) and rule.get("deleteObjectsTransition")]
+            if any(deletes_within(condition, READ_DAYS) for condition in deletions):
                 continue
             ia = (storage.get(r["name"]) or {}).get("InfrequentAccess") or {}
             r.setdefault("leftsize", {}).update({
@@ -250,9 +260,28 @@ class ColdStandardStorageFilter(Filter):
                 "standardReadGB": round(read / GB, 1),
                 "readDays": READ_DAYS,
                 "prefixTransitionRules": len(transitions),
+                "lifecycleRuleCount": len(rules),
             })
             matched.append(r)
         return matched
+
+
+def deletes_within(condition: Optional[Dict[str, Any]], days: int) -> bool:
+    """Whether a deletion condition removes objects within `days`: an age below it, or a date
+    less than `days` from now."""
+    age = age_days(condition)
+    if age is not None:
+        return age < days
+    date = (condition or {}).get("date")
+    if (condition or {}).get("type") != "Date" or not date:
+        return False
+    try:
+        when = datetime.fromisoformat(str(date).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when < datetime.now(timezone.utc) + timedelta(days=days)
 
 
 def storage_class(value: Optional[str]) -> str:
