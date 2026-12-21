@@ -21,7 +21,7 @@ from c7n.manager import ResourceManager
 
 import c7n_cloudflare  # noqa: F401  registers the cloudflare provider
 import leftsize_azure  # noqa: F401  registers LeftSize's Azure filters (query-api-keys)
-import leftsize_aws  # noqa: F401  registers LeftSize's AWS resources (bedrock-model-usage)
+import leftsize_aws  # noqa: F401  registers LeftSize's AWS resources and filters (bedrock-model-usage, nat-gateway-no-traffic)
 
 # `custodian schema cloudflare...` only accepts names in this tuple
 if "cloudflare" not in c7n.resources.PROVIDER_NAMES:

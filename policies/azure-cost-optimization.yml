@@ -161,6 +161,14 @@ policies:
         key: 'properties.publicIPAllocationMethod'
         op: 'eq'
         value: 'Static'
+      # IPv4 only: public IPv6 addresses (and prefixes) are free in Azure.
+      # An absent version means IPv4 (the API default).
+      # https://learn.microsoft.com/azure/virtual-network/ip-services/ipv6-overview#pricing
+      - type: value
+        key: 'properties.publicIPAddressVersion'
+        value_type: normalize
+        op: ne
+        value: ipv6
     actions:
       - type: tag
         tag: leftsize-unused-ip-delete

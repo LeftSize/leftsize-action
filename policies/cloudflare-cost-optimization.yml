@@ -29,6 +29,13 @@ policies:
       - https://developers.cloudflare.com/billing/change-plan/
     resource: cloudflare.zone
     filters:
+      # The zones API marks `plan` as deprecated (no date, no replacement on the zone
+      # object; checked 2026-12-21). Its successor, GET /zones/{id}/subscription
+      # (rate_plan.id; 404 code 1207 for Free zones), needs the Billing Read token
+      # permission, which LeftSize doesn't ask for yet. Keep `plan.legacy_id` until
+      # Cloudflare removes it; see leftsize-action#28.
+      # https://developers.cloudflare.com/api/resources/zones/methods/list/
+      # https://developers.cloudflare.com/api/resources/zones/subresources/subscriptions/methods/get/
       # `ne` alone would also match a zone without plan data
       - type: value
         key: plan.legacy_id

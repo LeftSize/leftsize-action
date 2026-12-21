@@ -693,21 +693,41 @@ policies:
       - type: value
         key: 'State'
         value: 'available'
-      # No outbound traffic in 7 days
-      - type: metrics
-        name: BytesOutToDestination
-        namespace: AWS/NATGateway
-        op: equal
-        value: 0
-        statistics: Sum
-        days: 7
-        missing-value: 0
       # Gateway is older than 7 days
       - type: value
         key: 'CreateTime'
         op: greater-than
         value_type: age
         value: 7
+      # No outbound traffic in 7 days: the Sum over the whole window is 0
+      - or:
+          # Zonal gateways (AvailabilityMode zonal, or absent on older API answers)
+          # publish one series with dimension [NatGatewayId]
+          - and:
+              - type: value
+                key: 'AvailabilityMode'
+                op: ne
+                value: 'regional'
+              - type: metrics
+                name: BytesOutToDestination
+                namespace: AWS/NATGateway
+                op: equal
+                value: 0
+                statistics: Sum
+                days: 7
+                missing-value: 0
+          # Regional gateways publish per Availability Zone ([NatGatewayId,
+          # AvailabilityZone]); per the AWS docs only zonal gateways use NatGatewayId
+          # alone, so the metrics filter above would see no data and report 0.
+          # Sum all of the gateway's series instead.
+          # https://docs.aws.amazon.com/vpc/latest/userguide/metrics-dimensions-nat-gateway.html
+          - and:
+              - type: value
+                key: 'AvailabilityMode'
+                value: 'regional'
+              - type: nat-gateway-no-traffic
+                metric: BytesOutToDestination
+                days: 7
     actions:
       - type: tag
         key: leftsize-inactive-nat-delete

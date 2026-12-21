@@ -9,6 +9,10 @@ that wrapper, see `custodian_command` in run.py).
   count towards the model they route to.
 - `bedrock-end-of-life` filter: the models in use that AWS lists with an end-of-life date
   for the scanned Region (the table is the policy's, so it can be reviewed with it).
+- `nat-gateway-no-traffic` filter (`aws.nat-gateway`): gateways whose metric sums to zero
+  over the last N days across all of their CloudWatch series. Regional NAT gateways
+  publish per Availability Zone ([NatGatewayId, AvailabilityZone]), so the stock
+  `metrics` filter (dimension [NatGatewayId] only) finds no data for them.
 """
 
 import datetime
@@ -20,6 +24,7 @@ from c7n.filters import Filter
 from c7n.manager import resources
 from c7n.query import DescribeSource, QueryResourceManager, TypeInfo
 from c7n.resources.resource_map import ResourceMap
+from c7n.resources.vpc import NATGateway
 from c7n.utils import local_session, type_schema
 
 log = logging.getLogger('custodian.leftsize.aws')
@@ -207,3 +212,73 @@ class BedrockEndOfLifeFilter(Filter):
 # Custodian checks this static map before its registry (get_resource_class), so policies
 # with `resource: aws.bedrock-model-usage` validate
 ResourceMap.setdefault('aws.bedrock-model-usage', 'leftsize_aws.BedrockModelUsage')
+
+
+NAT_NAMESPACE = 'AWS/NATGateway'
+
+
+def nat_gateway_total(client: Any, nat_gateway_id: str, metric: str, days: int,
+                      now: Optional[datetime.datetime] = None) -> float:
+    """The Sum of `metric` over the last `days` days, added up over every CloudWatch series
+    of the gateway (a regional gateway has one per Availability Zone it serves).
+
+    ListMetrics with only the NatGatewayId dimension returns every series that has it,
+    whatever the other dimensions. It only lists series with data in the last two weeks,
+    so a gateway without any series counts as 0 (like `missing-value: 0`); hence the
+    filter's `days` is at most 14. The total is a Sum over the whole window (every
+    datapoint of every series), not the latest value: traffic anywhere in the window
+    keeps the gateway. A failed call raises: an unread metric must not read as
+    "no traffic".
+    https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_ListMetrics.html
+    """
+    series = []
+    for page in client.get_paginator('list_metrics').paginate(
+            Namespace=NAT_NAMESPACE, MetricName=metric,
+            Dimensions=[{'Name': 'NatGatewayId', 'Value': nat_gateway_id}]):
+        for m in page.get('Metrics', []):
+            series.append(m.get('Dimensions') or [])
+    end = now or datetime.datetime.now(datetime.timezone.utc)
+    start = end - datetime.timedelta(days=days)
+    total = 0.0
+    for dimensions in series:
+        response = client.get_metric_statistics(
+            Namespace=NAT_NAMESPACE, MetricName=metric, Dimensions=dimensions,
+            StartTime=start, EndTime=end, Period=days * 86400, Statistics=['Sum'])
+        total += sum(point.get('Sum', 0) for point in response.get('Datapoints', []))
+    return total
+
+
+@NATGateway.filter_registry.register('nat-gateway-no-traffic')
+class NatGatewayNoTrafficFilter(Filter):
+    """NAT gateways whose `metric` sums to 0 over the last `days` days, over all their
+    CloudWatch series (zonal: [NatGatewayId]; regional: [NatGatewayId, AvailabilityZone]).
+
+    The total is stored as `c7n:nat-traffic` ({metric, days, sum}).
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: nat-gateway-no-traffic
+            metric: BytesOutToDestination
+            days: 7
+    """
+
+    schema = type_schema('nat-gateway-no-traffic',
+                         metric={'type': 'string'},
+                         days={'type': 'integer', 'minimum': 1, 'maximum': 14})
+    permissions = ('cloudwatch:ListMetrics', 'cloudwatch:GetMetricStatistics')
+    annotation_key = 'c7n:nat-traffic'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        client = local_session(self.manager.session_factory).client('cloudwatch')
+        metric = self.data.get('metric', 'BytesOutToDestination')
+        days = self.data.get('days', 7)
+        matched = []
+        for resource in resources:
+            total = nat_gateway_total(client, resource['NatGatewayId'], metric, days)
+            resource[self.annotation_key] = {'metric': metric, 'days': days, 'sum': total}
+            if total == 0:
+                matched.append(resource)
+        return matched
