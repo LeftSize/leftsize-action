@@ -50,6 +50,7 @@ def test_rule_count() -> None:
     # Their Amazon Linux 2023 counterparts are supported until 2029-06-30
     ('java8.al2023', False),
     ('java11.al2023', False),
+    ('ruby3.4', False),         # deprecated 2028-03-31, outside the window until 2027-09-30
     ('nodejs24.x', False),      # deprecated 2028-04-30, outside the window until 2027-10-30
     ('python3.13', False),
     ('provided.al2023', False),

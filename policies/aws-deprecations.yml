@@ -43,7 +43,8 @@ policies:
       The Amazon Linux 2023 Java runtimes (java8.al2023, java11.al2023, java17.al2023)
       are supported until 2029-06-30 and are not matched.
 
-      Next to add: nodejs24.x (deprecation 2028-04-30) enters the window on 2027-10-30.
+      Next to add: ruby3.4 (deprecation 2028-03-31) enters the window on 2027-09-30,
+      then nodejs24.x (deprecation 2028-04-30) on 2027-10-30.
       Container-image functions have no Runtime field and are never matched.
 
       Reference: https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
