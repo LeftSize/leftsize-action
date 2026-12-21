@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **AWS:** `leftsize-lambda-deprecated-runtime` now also flags the Amazon Linux 2 runtimes `python3.11`, `java11`, `java17` and `java8.al2` (deprecated June 30, 2027; block create July 29, 2027, block update August 31, 2027). Their Amazon Linux 2023 counterparts (`java8.al2023`, `java11.al2023`, `java17.al2023`) are supported until June 30, 2029 and are not flagged. Next review: March 31, 2027.
+- **Azure:** `leftsize-unused-public-ip` skips public IPv6 addresses: Azure doesn't charge for public IPv6 addresses or prefixes.
+
+### Fixed
+- **AWS:** `leftsize-inactive-nat-gateway` no longer flags busy regional NAT gateways. Regional NAT gateways publish their CloudWatch metrics per Availability Zone (dimensions `NatGatewayId` + `AvailabilityZone`), so the rule's `NatGatewayId`-only query found no data and treated it as zero traffic. For regional gateways the rule now adds up `BytesOutToDestination` over all their Availability Zone series (new filter `nat-gateway-no-traffic`; needs `cloudwatch:ListMetrics`, part of ReadOnlyAccess). Zonal gateways are checked as before. The rule also checks the gateway's age before reading metrics.
+
 ## [1.0.39] - 2026-12-14
 
 ### Added

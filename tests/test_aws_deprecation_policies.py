@@ -42,8 +42,16 @@ def test_rule_count() -> None:
     ('java17.al2023', False),
     ('dotnet8', True),
     ('ruby3.3', True),
-    ('java8.al2', False),       # not yet inside the 6-month window
-    ('python3.11', False),      # deprecated 2027-06-30, outside the window until 2026-12-31
+    # Amazon Linux 2 runtimes deprecated 2027-06-30 (inside the 6-month window)
+    ('python3.11', True),
+    ('java11', True),
+    ('java17', True),
+    ('java8.al2', True),
+    # Their Amazon Linux 2023 counterparts are supported until 2029-06-30
+    ('java8.al2023', False),
+    ('java11.al2023', False),
+    ('nodejs24.x', False),      # deprecated 2028-04-30, outside the window until 2027-10-30
+    ('python3.13', False),
     ('provided.al2023', False),
 ])
 def test_lambda_runtime(runtime: str, expected: bool) -> None:

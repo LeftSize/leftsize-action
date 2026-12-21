@@ -19,7 +19,7 @@ policies:
   - name: leftsize-lambda-deprecated-runtime
     description: |
       Find Lambda functions on a runtime that is deprecated, or will be deprecated
-      within ~6 months (verified 2026-12-02).
+      within ~6 months (verified 2026-12-21).
 
       Lambda lifecycle: at the deprecation date AWS stops security patches and
       technical support. Later, Lambda blocks function create, then function update.
@@ -35,12 +35,15 @@ policies:
       - ruby2.7, nodejs14.x, python3.7 (Dec 2023; create already blocked)
       - older runtimes (create AND update already blocked)
 
-      Deprecating within ~6 months (checked 2026-12-02):
+      Deprecating within ~6 months (checked 2026-12-21):
       - ruby3.3: 2027-03-31
       - nodejs22.x: 2027-05-30
+      - python3.11, java11, java17, java8.al2 (Amazon Linux 2): 2027-06-30
 
-      NOT yet included (add when inside the 6-month window):
-      - python3.11, java11, java17, java8.al2 (deprecation 2027-06-30) -> add after 2026-12-31
+      The Amazon Linux 2023 Java runtimes (java8.al2023, java11.al2023, java17.al2023)
+      are supported until 2029-06-30 and are not matched.
+
+      Next to add: nodejs24.x (deprecation 2028-04-30) enters the window on 2027-10-30.
       Container-image functions have no Runtime field and are never matched.
 
       Reference: https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtimes.html
@@ -49,8 +52,8 @@ policies:
       category: deprecation
       severity: high
       tier: pro
-      review_by: '2026-12-31'
-      review_note: 'After 2026-12-31: add python3.11, java11, java17 and java8.al2 (deprecated 2027-06-30)'
+      review_by: '2027-03-31'
+      review_note: 'ruby3.3 is deprecated on 2027-03-31: move it to the deprecated list; re-check the AWS dates'
     filters:
       # Exact identifiers only (java17 must not match java17.al2023, etc.)
       - type: value
@@ -60,6 +63,10 @@ policies:
           # Deprecating within ~6 months
           - 'ruby3.3'
           - 'nodejs22.x'
+          - 'python3.11'
+          - 'java11'
+          - 'java17'
+          - 'java8.al2'
           # Deprecated; create blocked 2027-07-29, update blocked 2027-08-31
           - 'dotnet8'
           - 'python3.10'

@@ -22,6 +22,8 @@ import c7n.filters.metrics as metrics  # noqa: E402
 import c7n.resources.rds as rds  # noqa: E402
 import c7n.resources.vpc as vpc  # noqa: E402
 
+import leftsize_aws  # noqa: E402  registers nat-gateway-no-traffic
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import run as runner  # noqa: E402
 
@@ -164,12 +166,125 @@ def test_unused_alb(lb_type: str, requests: Optional[float], expected: bool, clo
     assert run('leftsize-unused-alb', lb) is expected
 
 
-@pytest.mark.parametrize('bytes_out, expected', [(None, True), (0.0, True), (1024.0, False)])
-def test_inactive_nat_gateway(bytes_out: Optional[float], expected: bool, cloudwatch: FakeCloudWatch) -> None:
+@pytest.mark.parametrize('mode', [None, 'zonal'])
+@pytest.mark.parametrize('bytes_out, expected', [(None, True), (0.0, True), (1.0, False), (1024.0, False)])
+def test_inactive_nat_gateway(mode: Optional[str], bytes_out: Optional[float], expected: bool,
+                              cloudwatch: FakeCloudWatch) -> None:
     cloudwatch.values['BytesOutToDestination'] = bytes_out
-    nat = {'NatGatewayId': 'nat-0abc', 'State': 'available', 'CreateTime': ago(30)}
+    nat: Dict[str, Any] = {'NatGatewayId': 'nat-0abc', 'State': 'available', 'CreateTime': ago(30)}
+    if mode:
+        nat['AvailabilityMode'] = mode
     assert run('leftsize-inactive-nat-gateway', nat) is expected
     assert cloudwatch.calls[0]['Dimensions'] == [{'Name': 'NatGatewayId', 'Value': 'nat-0abc'}]
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+])
+def test_inactive_nat_gateway_age_boundary(age: timedelta, expected: bool, cloudwatch: FakeCloudWatch) -> None:
+    nat = {'NatGatewayId': 'nat-0abc', 'State': 'available', 'CreateTime': NOW - age}
+    assert run('leftsize-inactive-nat-gateway', nat) is expected
+
+
+class FakeRegionalCloudWatch:
+    """CloudWatch for a regional NAT gateway: one series per Availability Zone, and none
+    with NatGatewayId alone (GetMetricStatistics on that returns no datapoints)."""
+
+    def __init__(self, sums: Dict[str, float]) -> None:
+        self.sums = sums  # AZ -> Sum of BytesOutToDestination; absent AZ: no series
+        self.listed: List[Dict[str, Any]] = []
+        self.calls: List[Dict[str, Any]] = []
+
+    def get_paginator(self, name: str) -> 'FakeRegionalCloudWatch':
+        assert name == 'list_metrics'
+        return self
+
+    def paginate(self, **params: Any) -> Iterator[Dict[str, Any]]:
+        self.listed.append(params)
+        nat_id = params['Dimensions'][0]['Value']
+        yield {'Metrics': [{'Namespace': params['Namespace'], 'MetricName': params['MetricName'],
+                            'Dimensions': [{'Name': 'NatGatewayId', 'Value': nat_id},
+                                           {'Name': 'AvailabilityZone', 'Value': az}]}
+                           for az in self.sums]}
+
+    def get_metric_statistics(self, **params: Any) -> Dict[str, Any]:
+        self.calls.append(params)
+        names = {d['Name']: d['Value'] for d in params['Dimensions']}
+        if 'AvailabilityZone' not in names:
+            return {'Datapoints': []}
+        return {'Datapoints': [{'Sum': self.sums[names['AvailabilityZone']], 'Timestamp': NOW}]}
+
+
+@pytest.fixture
+def regional_cloudwatch(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRegionalCloudWatch]:
+    cw = FakeRegionalCloudWatch({})
+    monkeypatch.setattr(metrics, 'local_session', lambda factory: FakeSession(cw))  # type: ignore[arg-type]
+    monkeypatch.setattr(leftsize_aws, 'local_session', lambda factory: FakeSession(cw))  # type: ignore[arg-type]
+    yield cw
+
+
+@pytest.mark.parametrize('sums, expected', [
+    ({}, True),                                          # no series in the last two weeks
+    ({'eu-west-1a': 0.0, 'eu-west-1b': 0.0}, True),
+    ({'eu-west-1a': 0.0, 'eu-west-1b': 1.0}, False),     # one byte in one AZ
+    ({'eu-west-1a': 5000.0, 'eu-west-1b': 0.0}, False),
+])
+def test_inactive_regional_nat_gateway(sums: Dict[str, float], expected: bool,
+                                       regional_cloudwatch: FakeRegionalCloudWatch) -> None:
+    regional_cloudwatch.sums.update(sums)
+    nat = {'NatGatewayId': 'nat-0reg', 'State': 'available', 'CreateTime': ago(30), 'AvailabilityMode': 'regional'}
+    assert run('leftsize-inactive-nat-gateway', nat) is expected
+    assert regional_cloudwatch.listed == [{'Namespace': 'AWS/NATGateway', 'MetricName': 'BytesOutToDestination',
+                                           'Dimensions': [{'Name': 'NatGatewayId', 'Value': 'nat-0reg'}]}]
+    # Every AZ series is read, never the NatGatewayId-only series a regional gateway lacks
+    assert sorted(c['Dimensions'][1]['Value'] for c in regional_cloudwatch.calls) == sorted(sums)
+    for call in regional_cloudwatch.calls:
+        assert call['Statistics'] == ['Sum'] and call['Period'] == 7 * 86400
+        assert call['EndTime'] - call['StartTime'] == timedelta(days=7)
+
+
+def test_regional_nat_gateway_with_traffic_was_a_false_positive(regional_cloudwatch: FakeRegionalCloudWatch) -> None:
+    """The stock metrics filter alone reads [NatGatewayId], which has no data for a regional
+    gateway, and missing-value 0 then flags a busy gateway."""
+    regional_cloudwatch.sums.update({'eu-west-1a': 10_000_000.0})
+    busy = {'NatGatewayId': 'nat-0reg', 'State': 'available', 'CreateTime': ago(30), 'AvailabilityMode': 'regional'}
+    assert run('leftsize-inactive-nat-gateway', busy) is False
+
+
+def test_regional_nat_gateway_annotation(regional_cloudwatch: FakeRegionalCloudWatch) -> None:
+    regional_cloudwatch.sums.update({'eu-west-1a': 0.0})
+    nat = {'NatGatewayId': 'nat-0reg', 'State': 'available', 'CreateTime': ago(30), 'AvailabilityMode': 'regional'}
+    manager = Policy(DOCS['leftsize-inactive-nat-gateway'], Config.empty(region='eu-west-1')).resource_manager
+    [matched] = manager.filter_resources([nat])
+    assert matched['c7n:nat-traffic'] == {'metric': 'BytesOutToDestination', 'days': 7, 'sum': 0.0}
+
+
+def test_regional_nat_gateway_failed_read_is_not_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Denied(FakeRegionalCloudWatch):
+        def get_metric_statistics(self, **params: Any) -> Dict[str, Any]:
+            raise RuntimeError('AccessDenied')
+
+    cw = Denied({'eu-west-1a': 0.0})
+    monkeypatch.setattr(leftsize_aws, 'local_session', lambda factory: FakeSession(cw))  # type: ignore[arg-type]
+    nat = {'NatGatewayId': 'nat-0reg', 'State': 'available', 'CreateTime': ago(30), 'AvailabilityMode': 'regional'}
+    with pytest.raises(RuntimeError):
+        run('leftsize-inactive-nat-gateway', nat)
+
+
+def test_nat_gateway_total_growing_and_shrinking() -> None:
+    """The window's Sum is what counts, not the latest datapoint: a gateway whose traffic
+    stopped (shrinking) or only started (growing) inside the window is not idle."""
+    class TwoPoints(FakeRegionalCloudWatch):
+        def get_metric_statistics(self, **params: Any) -> Dict[str, Any]:
+            return {'Datapoints': [{'Sum': self.sums['a'], 'Timestamp': ago(6)},
+                                   {'Sum': self.sums['b'], 'Timestamp': ago(1)}]}
+
+    shrinking = TwoPoints({'a': 500.0, 'b': 0.0})
+    growing = TwoPoints({'a': 0.0, 'b': 500.0})
+    # list_metrics returns one series per key in sums; the total adds every datapoint of each
+    assert leftsize_aws.nat_gateway_total(shrinking, 'nat-1', 'BytesOutToDestination', 7, NOW) == 1000.0
+    assert leftsize_aws.nat_gateway_total(growing, 'nat-1', 'BytesOutToDestination', 7, NOW) == 1000.0
 
 
 SERVICE_BASE = {'serviceArn': 'arn:aws:ecs:eu-west-1:123456789012:service/c1/api', 'serviceName': 'api', 'desiredCount': 2, 'createdAt': ago(30), 'Tags': []}

@@ -154,6 +154,9 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
    ('used by a NAT gateway', pip(natGateway=NAT), False),
    ('linked to a cross-region LB IP', pip(linkedPublicIPAddress={'id': 'x'}), False),
    ('dynamic, no association', pip(publicIPAllocationMethod='Dynamic'), False),
+   ('static IPv4, no association', pip(publicIPAddressVersion='IPv4'), True),
+   ('static IPv6, no association (free)', pip(publicIPAddressVersion='IPv6'), False),
+   ('static IPv6, other casing', pip(publicIPAddressVersion='ipv6'), False),
  ],
  'leftsize-inactive-azure-load-balancer': [
    ('no pools', lb(), True),
