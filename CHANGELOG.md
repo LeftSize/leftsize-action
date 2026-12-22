@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Action:** bumped the pinned `actions/setup-python` (v5 to v7.1.0) and `actions/cache` (v4 to v6.1.0) to releases that run on Node 24 (Node 20 actions are deprecated on GitHub runners). Inputs we use are unchanged; self-hosted runners need Actions runner v2.327.1 or later.
 - **AWS:** `leftsize-lambda-deprecated-runtime` now also flags the Amazon Linux 2 runtimes `python3.11`, `java11`, `java17` and `java8.al2` (deprecated June 30, 2027; block create July 29, 2027, block update August 31, 2027). Their Amazon Linux 2023 counterparts (`java8.al2023`, `java11.al2023`, `java17.al2023`) are supported until June 30, 2029 and are not flagged. Next review: March 31, 2027.
 - **Azure:** `leftsize-unused-public-ip` skips public IPv6 addresses: Azure doesn't charge for public IPv6 addresses or prefixes.
 

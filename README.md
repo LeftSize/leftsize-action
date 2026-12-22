@@ -543,6 +543,8 @@ jobs:
     runs-on: ubuntu-latest  # Required
 ```
 
+Self-hosted runners must run GitHub Actions runner v2.327.1 or later (the action uses Node 24 actions).
+
 ## Runner minutes
 
 LeftSize runs on **your** GitHub Actions runners, not our infrastructure:
