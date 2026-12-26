@@ -31,6 +31,8 @@ def aws(name: Optional[str] = None, **tags: str) -> Dict[str, Any]:
 @pytest.mark.parametrize('label,resource,expected', [
     # One subscription, environments in resource group suffixes and resource names
     ('acceptance VM by name', az('Shop-NG-A', 'shoppf-acc-ssh-vm'), 'acceptance'),
+    ('production tag wins over an earlier dev tag', az('Shop-NG-A', 'vm1', Environment='Dev', Stage='Production'), 'production'),
+    ('production tag wins over a later dev tag', az('Shop-NG-A', 'vm1', Stage='Production', Environment='Dev'), 'production'),
     ('production VM by name', az('Shop-NG-P', 'shoppf-prod-ssh-vm'), 'production'),
     ('acceptance group suffix only', az('Shop-NG-A', 'vnet-core'), 'acceptance'),
     ('production group suffix only', az('Shop-NG-P', 'vnet-core'), 'production'),
