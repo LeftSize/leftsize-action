@@ -403,6 +403,7 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
  ],
  'leftsize-snapshot-full-not-incremental': [
    ('full, Premium_LRS, 30 days', snapshot('Premium_LRS'), True),
+   ('full, Premium_ZRS, 30 days', snapshot('Premium_ZRS'), True),
    # Threshold: 7+ days old (op ge 7)
    ('full, Premium_LRS, 7 days (boundary)', snapshot('Premium_LRS', days=7), True),
    ('full, Premium_LRS, 6 days', snapshot('Premium_LRS', days=6), False),

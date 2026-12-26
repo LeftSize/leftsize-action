@@ -484,3 +484,22 @@ class TestPricingFields:
     def test_aks_node_pool_sizes_incomplete(self):
         aks = {'properties': {'agentPoolProfiles': [{'name': 'p', 'vmSize': 'Standard_B2ms'}]}}
         assert 'nodePoolSizes' not in extract_resource_fields(aks, 'azure.aks')
+
+
+class TestAzureMetricValues:
+    """c7n:metrics measurements: numbers only (None = empty interval, bools aren't values)."""
+
+    def test_values_skip_none_and_bools(self):
+        r = {"c7n:metrics": {"CapacityUnits, average, 720.0, 1:00:00, None":
+                             {"measurement": [1.5, None, True, False, 3, "4"]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == [1.5, 3]
+        assert run._azure_metric_average(r, "CapacityUnits") == 2.2
+
+    def test_only_bools_count_as_no_data(self):
+        r = {"c7n:metrics": {"CapacityUnits, average": {"measurement": [True, False]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == []
+        assert run._azure_metric_average(r, "CapacityUnits") is None
+
+    def test_other_metric_is_ignored(self):
+        r = {"c7n:metrics": {"CapacityUnitsX, average": {"measurement": [5.0]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == []

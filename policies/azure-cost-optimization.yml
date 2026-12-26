@@ -960,10 +960,11 @@ policies:
       Standard HDD costs about the same as a first incremental one, so it is only
       reported when it is on Premium storage or when the same disk has two or more full
       snapshots of 7+ days (run.py _full_snapshots_worth_converting). A full snapshot
-      can't be converted in place. A Premium one can be copied to a Standard HDD snapshot
-      (same point in time, about a third of the price) before deleting it; for a series of
-      full snapshots the saving comes from taking the next ones as incremental snapshots
-      of the disk and deleting the full ones when they are no longer needed.
+      can't become incremental, but a Premium one can move to Standard HDD in place
+      (`az snapshot update --sku Standard_LRS`, same point in time, about a third of the
+      price); for a series of full snapshots the saving comes from taking the next ones as
+      incremental snapshots of the disk and deleting the full ones when they are no longer
+      needed.
 
       Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-incremental-snapshots
       Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-understand-billing#snapshot-billing

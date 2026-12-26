@@ -2832,7 +2832,9 @@ def _storage_target_sku(resource: Dict[str, Any]) -> Optional[str]:
 
 def _snapshot_source_name(resource: Dict[str, Any]) -> Optional[str]:
     source = ((resource.get('properties') or {}).get('creationData') or {}).get('sourceResourceId')
-    return source.rstrip('/').rsplit('/', 1)[-1] or None if isinstance(source, str) and source else None
+    if not isinstance(source, str) or not source:
+        return None
+    return source.rstrip('/').rsplit('/', 1)[-1] or None
 
 
 def _app_gateway_unused_reserved_cu(resource: Dict[str, Any]) -> Optional[int]:
