@@ -528,6 +528,12 @@ def test_snapshots_of_the_same_disk_incarnation_are_siblings() -> None:
     assert {r['c7n:leftsize-full-snapshots-of-source'] for r in kept} == {2}
 
 
+def test_source_unique_id_compares_case_insensitively() -> None:
+    snaps = [snapshot('Standard_LRS', source=DISK_A, unique='ABC-1', name='a1', id='/x/a1'),
+             snapshot('Standard_LRS', source=DISK_A, unique='abc-1', name='a2', id='/x/a2')]
+    assert snapshot_names(snaps) == ['a1', 'a2']
+
+
 def test_full_snapshots_younger_than_7_days_do_not_count_as_siblings() -> None:
     snaps = [snapshot('Standard_LRS', source=DISK_A, name='old', id='/x/old'),
              snapshot('Standard_LRS', source=DISK_A, days=3, name='new', id='/x/new')]
