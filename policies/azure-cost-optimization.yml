@@ -944,3 +944,146 @@ policies:
       category: cost-optimization
       severity: low
       tier: free
+
+  # --- Non-production tiers (PointFive batch 1, LeftSize/leftsize-action#35) ---
+  # Non-production is decided per resource by classify_environment in run.py (after
+  # Custodian): environment tags on the resource or its resource group, then words in
+  # the resource or resource group name, a resource group suffix such as -A or -T, then
+  # the subscription name/tags. Any production signal wins; resources without positive
+  # non-production evidence are never reported (POLICY_POST_FILTERS).
+
+  - name: leftsize-apim-premium-tier-nonprod
+    description: |
+      Find non-production API Management instances on the Standard or Premium tier
+      (classic or v2).
+
+      Developer (classic) costs about $48/month per instance and Basic v2 about $150,
+      against about $687 (Standard), $700 (Standard v2) and $2,795-2,800 (Premium,
+      Premium v2) per unit (westeurope list prices, Azure Retail Prices API, December 2026).
+      Classic tiers can move between Developer, Basic, Standard and Premium in place
+      (moving to or from Developer causes downtime); among the v2 tiers Microsoft
+      documents in-place changes only between Basic v2 and Standard v2, so Premium v2 and
+      a move between classic and v2 mean a new instance. Consumption, Developer, Basic and Basic v2 are not flagged.
+
+      Reference: https://learn.microsoft.com/en-us/azure/api-management/upgrade-and-scale
+      Reference: https://azure.microsoft.com/pricing/details/api-management/
+    resource: azure.api-management
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['Standard', 'Premium', 'StandardV2', 'PremiumV2']
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-servicebus-premium-nonprod
+    description: |
+      Find non-production Service Bus namespaces on the Premium tier.
+
+      Premium is billed per messaging unit (1, 2, 4, 8 or 16), about $677 per unit per
+      month in westeurope; Standard has a $10/month base charge plus operations (Azure
+      Retail Prices API, December 2026). A namespace can't be downgraded from Premium to
+      Standard in place (Microsoft's migration tool only upgrades Standard to Premium):
+      the fix is to create a Standard namespace, recreate the queues, topics and
+      subscriptions, move the applications and delete the Premium namespace. Premium-only
+      features (private endpoints and VNet service endpoints, messages over 256 KB,
+      geo-replication, customer-managed keys, JMS 2.0) block that move.
+
+      Reference: https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-premium-messaging
+      Reference: https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-migrate-standard-premium
+    resource: azure.servicebus-namespace
+    filters:
+      - type: value
+        key: 'sku.name'
+        value: 'Premium'
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-postgresql-flexible-ha-nonprod
+    description: |
+      Find non-production Azure Database for PostgreSQL flexible servers with high
+      availability (zone-redundant or same-zone) turned on.
+
+      The standby replica uses the same compute and storage configuration as the
+      primary, so high availability roughly doubles the server's compute and storage cost.
+      Turning it off removes the standby and is an online operation
+      (`az postgres flexible-server update --zonal-resiliency Disabled`, Azure CLI 2.87.0+).
+      Stopped servers are skipped: a stopped server's compute isn't billed.
+
+      Reference: https://learn.microsoft.com/en-us/azure/postgresql/high-availability/concepts-high-availability
+      Reference: https://learn.microsoft.com/en-us/azure/postgresql/high-availability/how-to-configure-high-availability
+    resource: azure.postgresql-flexibleserver
+    filters:
+      - type: value
+        key: 'properties.highAvailability.mode'
+        op: in
+        value: ['ZoneRedundant', 'SameZone']
+      - type: value
+        key: 'properties.state'
+        op: ne
+        value: 'Stopped'
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-cosmos-multi-region-nonprod
+    description: |
+      Find non-production Azure Cosmos DB accounts replicated to more than one region.
+
+      Provisioned throughput (RU/s) and storage are billed in every region of the
+      account, so each extra region adds roughly the cost of the first one. Regions are
+      counted from properties.locations (all regions of the account, read and write).
+      In single-region write mode the write region can't be removed; remove the read
+      regions instead (`az cosmosdb update --locations ...` with only the regions to keep).
+
+      Reference: https://learn.microsoft.com/en-us/azure/cosmos-db/how-to-manage-database-account
+      Reference: https://learn.microsoft.com/en-us/azure/cosmos-db/manage-with-cli
+    resource: azure.cosmosdb
+    filters:
+      - type: value
+        key: 'properties.locations'
+        value_type: size
+        op: gt
+        value: 1
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-search-replicas-partitions-nonprod
+    description: |
+      Find non-production Azure AI Search services (dedicated tiers) with more than one
+      replica or more than one partition.
+
+      Dedicated services are billed per search unit (replicas x partitions): 2 replicas
+      x 2 partitions costs four times a 1 x 1 service. A second replica only buys query
+      availability (SLA needs 2 replicas for reads, 3 for reads and writes) and extra
+      partitions only storage and indexing throughput. Free and Serverless services have
+      no replicas or partitions to scale and are not flagged.
+
+      Reference: https://learn.microsoft.com/en-us/azure/search/search-capacity-planning
+      Reference: https://azure.microsoft.com/pricing/details/search/
+    resource: azure.search
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['basic', 'standard', 'standard2', 'standard3', 'storage_optimized_l1', 'storage_optimized_l2']
+      - or:
+          - type: value
+            key: 'properties.replicaCount'
+            op: gt
+            value: 1
+          - type: value
+            key: 'properties.partitionCount'
+            op: gt
+            value: 1
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free

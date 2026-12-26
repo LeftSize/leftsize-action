@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 - **Cloudflare:** `leftsize-cloudflare-workers-ai-deprecated-model` is retired, together with its `cloudflare.ai-model` resource. Cloudflare removed the 24 models on November 20, 2026 (requests fail with HTTP 410) and announced no further removal round, so the rule has nothing left to warn about. The token no longer needs Account Analytics Read for it (the R2 and Worker rules still do).
 
+### Added
+- **Azure:** five rules for production-grade tiers on non-production resources (LeftSize/leftsize-action#35). Like `leftsize-sql-business-critical-nonprod`, they only report resources with positive non-production evidence (environment tag on the resource, its resource group or subscription, or an environment word or suffix in the name); any production signal wins.
+  - `leftsize-apim-premium-tier-nonprod`: API Management on Standard, Premium, Standard v2 or Premium v2. Findings carry `skuName`, `skuCapacity`, `additionalLocations` and `virtualNetworkType`.
+  - `leftsize-servicebus-premium-nonprod`: Service Bus namespaces on Premium. Premium can't be downgraded in place; the fix is a new Standard namespace. Findings carry `skuName`, `messagingUnits` and `zoneRedundant`.
+  - `leftsize-postgresql-flexible-ha-nonprod`: PostgreSQL flexible servers with zone-redundant or same-zone high availability (stopped servers are skipped). Findings also carry `standbyAvailabilityZone` and `storageSizeGB`.
+  - `leftsize-cosmos-multi-region-nonprod`: Cosmos DB accounts in more than one region. Findings carry `regions`, `writeRegions`, `multipleWriteLocations` and `regionCount`.
+  - `leftsize-search-replicas-partitions-nonprod`: dedicated AI Search services (Basic, S1-S3, L1, L2) with more than one replica or partition. Findings carry `skuName`, `replicaCount`, `partitionCount`, `hostingMode` and `searchUnits` (replicas x partitions).
+
 ### Changed
 - **Cloudflare:** `leftsize-cloudflare-worker-full-log-sampling` description is in the present tense: per-GB Workers Observability pricing applies since December 1, 2026 (50 GB ingest and 10 GB-month storage included, then $0.25/GB and $0.10/GB-month).
 - **Action:** bumped the pinned `actions/setup-python` (v5 to v7.1.0) and `actions/cache` (v4 to v6.1.0) to releases that run on Node 24 (Node 20 actions are deprecated on GitHub runners). Inputs we use are unchanged; self-hosted runners need Actions runner v2.327.1 or later.
