@@ -2733,7 +2733,8 @@ def _avg_cpu_percent(resource: Dict[str, Any]) -> Optional[float]:
 
 def _azure_metric_values(resource: Dict[str, Any], metric: str) -> List[float]:
     """Numeric values an Azure `metric` filter fetched (c7n:metrics annotation, keyed by
-    "<metric>, ..."); empty intervals (None) are left out."""
+    "<metric>, ..."); empty intervals (None) and anything that isn't an int or float
+    (bools, strings) are left out."""
     for key, entry in (resource.get('c7n:metrics') or {}).items():
         if key.split(',')[0] == metric and isinstance(entry, dict):
             values = [v for v in entry.get('measurement') or []
