@@ -230,3 +230,50 @@ class TestAzureRuleResourceIds:
         rid = f"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-dev/providers/{provider_path}"
         assert extract_resource_id({"id": rid, "name": provider_path.rsplit('/', 1)[1]},
                                    {"cloud_provider": "azure"}) == rid
+
+
+class TestUnusedCapacityResources:
+    """Batch 3 (#37): every resource type gets a real ARN, never the aws:/unknown fallback."""
+
+    CFG = {'cloud_provider': 'aws', 'targets': {'aws': {'regions': ['eu-west-1']}}}
+
+    def test_capacity_reservation_uses_its_arn(self):
+        arn = 'arn:aws:ec2:eu-west-1:123456789012:capacity-reservation/cr-0abc'
+        r = {'CapacityReservationId': 'cr-0abc', 'CapacityReservationArn': arn, 'OwnerId': '123456789012',
+             'InstanceType': 'm5.large', 'AvailabilityZone': 'eu-west-1a', 'State': 'active',
+             'PlacementGroupArn': 'arn:aws:ec2:eu-west-1:123456789012:placement-group/pg'}
+        assert extract_resource_id(r, self.CFG) == arn
+
+    def test_dedicated_host_builds_arn(self):
+        r = {'HostId': 'h-0abc', 'HostProperties': {'InstanceType': 'm5.large'}, 'Instances': [],
+             'AvailabilityZone': 'eu-west-1a', 'OwnerId': '123456789012', 'State': 'available'}
+        assert extract_resource_id(r, self.CFG) == 'arn:aws:ec2:eu-west-1::dedicated-host/h-0abc'
+
+    def test_redshift_cluster_builds_arn(self):
+        # Redshift clusters carry a VpcId; they must not become a VPC finding
+        r = {'ClusterIdentifier': 'analytics', 'NodeType': 'ra3.xlplus', 'ClusterStatus': 'available',
+             'VpcId': 'vpc-1', 'ClusterNamespaceArn': 'arn:aws:redshift:eu-west-1:123456789012:namespace:abc'}
+        assert extract_resource_id(r, self.CFG) == 'arn:aws:redshift:eu-west-1::cluster:analytics'
+
+    def test_redshift_snapshot_is_not_a_cluster(self):
+        r = {'SnapshotIdentifier': 's1', 'ClusterIdentifier': 'analytics', 'NodeType': 'ra3.xlplus', 'Status': 'available'}
+        assert extract_resource_id(r, self.CFG) != 'arn:aws:redshift:eu-west-1::cluster:analytics'
+
+    def test_emr_cluster_uses_cluster_arn(self):
+        arn = 'arn:aws:elasticmapreduce:eu-west-1:123456789012:cluster/j-ABC123'
+        r = {'Id': 'j-ABC123', 'Name': 'etl', 'ClusterArn': arn, 'Status': {'State': 'WAITING'}}
+        assert extract_resource_id(r, self.CFG) == arn
+
+    def test_workspace_builds_arn(self):
+        r = {'WorkspaceId': 'ws-abc', 'UserName': 'jdoe', 'DirectoryId': 'd-1'}
+        assert extract_resource_id(r, self.CFG) == 'arn:aws:workspaces:eu-west-1::workspace/ws-abc'
+
+    @pytest.mark.parametrize('resource, name', [
+        ({'CapacityReservationId': 'cr-0abc'}, 'cr-0abc'),
+        ({'HostId': 'h-0abc'}, 'h-0abc'),
+        ({'ClusterIdentifier': 'analytics'}, 'analytics'),
+        ({'HostId': 'h-0abc', 'Tags': [{'Key': 'Name', 'Value': 'mac-builders'}]}, 'mac-builders'),
+    ])
+    def test_display_names(self, resource, name):
+        from run import resource_display_name
+        assert resource_display_name(resource) == name

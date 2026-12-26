@@ -447,3 +447,292 @@ def test_ebs_delete_on_termination_disabled(flags: List[bool], expected: bool) -
         {'DeviceName': f'/dev/sd{c}', 'Ebs': {'VolumeId': f'vol-{c}', 'DeleteOnTermination': f, 'AttachTime': ago(60)}}
         for c, f in zip('ab', flags)])
     assert run('leftsize-ebs-delete-on-termination-disabled', instance) is expected
+
+
+# --- Unused and idle capacity (PointFive batch 3, #37) ---------------------------------
+
+ACCOUNT = '123456789012'
+
+
+def run_owned(policy: str, resource: Dict[str, Any]) -> bool:
+    """Like run(), with the policy's {account_id} expanded the way `custodian run` does."""
+    p = Policy(DOCS[policy], Config.empty(region='eu-west-1', account_id=ACCOUNT))
+    p.expand_variables(p.get_variables())
+    return bool(p.resource_manager.filter_resources([resource]))
+
+
+class SeriesCloudWatch(FakeCloudWatch):
+    """Answers with several datapoints per metric ({metric name: [values]})."""
+
+    def __init__(self, series: Dict[str, List[float]]) -> None:
+        super().__init__({})
+        self.series = series
+
+    def get_metric_statistics(self, **params: Any) -> Dict[str, Any]:
+        self.calls.append(params)
+        stat = params['Statistics'][0]
+        return {'Datapoints': [{stat: v, 'Timestamp': ago(len(self.series[params['MetricName']]) - i)}
+                               for i, v in enumerate(self.series.get(params['MetricName'], []))]}
+
+
+@pytest.fixture
+def series_cloudwatch(monkeypatch: pytest.MonkeyPatch) -> Iterator[SeriesCloudWatch]:
+    cw = SeriesCloudWatch({})
+    monkeypatch.setattr(metrics, 'local_session', lambda factory: FakeSession(cw))  # type: ignore[arg-type]
+    yield cw
+
+
+def capacity_reservation(**extra: Any) -> Dict[str, Any]:
+    return dict({'CapacityReservationId': 'cr-0abc', 'OwnerId': ACCOUNT, 'State': 'active',
+                 'InstanceType': 'm5.large', 'InstancePlatform': 'Linux/UNIX', 'AvailabilityZone': 'eu-west-1a',
+                 'TotalInstanceCount': 2, 'AvailableInstanceCount': 2, 'StartDate': ago(30), 'CreateDate': ago(30),
+                 'ReservationType': 'default', 'Tags': [],
+                 'CapacityReservationArn': f'arn:aws:ec2:eu-west-1:{ACCOUNT}:capacity-reservation/cr-0abc'}, **extra)
+
+
+@pytest.mark.parametrize('label, extra, used, expected', [
+    ('all slots free, unused for 7 days', {}, 0.0, True),
+    ('no ReservationType field (older API answers)', {'ReservationType': None}, 0.0, True),
+    ('one slot in use now', {'AvailableInstanceCount': 1}, 0.0, False),
+    ('all slots in use', {'AvailableInstanceCount': 0}, 0.0, False),
+    ('free now but used in the window', {}, 1.0, False),
+    ('no CloudWatch data', {}, None, False),
+    ('shared with this account, owned by another', {'OwnerId': '999999999999'}, 0.0, False),
+    ('Capacity Block for ML', {'ReservationType': 'capacity-block'}, 0.0, False),
+    ('interruptible', {'Interruptible': True}, 0.0, False),
+    ('not interruptible', {'Interruptible': False}, 0.0, True),
+    ('on an Outpost', {'OutpostArn': 'arn:aws:outposts:eu-west-1:123456789012:outpost/op-1'}, 0.0, False),
+    ('expired', {'State': 'expired'}, 0.0, False),
+    ('cancelled', {'State': 'cancelled'}, 0.0, False),
+    ('scheduled (future-dated)', {'State': 'scheduled'}, 0.0, False),
+    ('zero-size reservation', {'TotalInstanceCount': 0, 'AvailableInstanceCount': 0}, 0.0, False),
+])
+def test_unused_capacity_reservation(label: str, extra: Dict[str, Any], used: Optional[float], expected: bool,
+                                     cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['UsedInstanceCount'] = used
+    cr = {k: v for k, v in capacity_reservation(**extra).items() if v is not None}
+    assert run_owned('leftsize-unused-ec2-capacity-reservation', cr) is expected, label
+
+
+def test_unused_capacity_reservation_queries_its_own_series(cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['UsedInstanceCount'] = 0.0
+    assert run_owned('leftsize-unused-ec2-capacity-reservation', capacity_reservation())
+    [call] = cloudwatch.calls
+    assert call['Namespace'] == 'AWS/EC2CapacityReservations'
+    assert call['Dimensions'] == [{'Name': 'CapacityReservationId', 'Value': 'cr-0abc'}]
+    assert call['Statistics'] == ['Maximum']
+    assert call['EndTime'] - call['StartTime'] == timedelta(days=7)
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+])
+def test_unused_capacity_reservation_start_boundary(age: timedelta, expected: bool, cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['UsedInstanceCount'] = 0.0
+    assert run_owned('leftsize-unused-ec2-capacity-reservation', capacity_reservation(StartDate=NOW - age)) is expected
+
+
+@pytest.mark.parametrize('points, expected', [
+    ([0.0, 0.0], True),
+    ([2.0, 0.0], False),  # shrinking: used early in the window, empty now
+    ([0.0, 1.0], False),  # growing: an instance started late in the window
+])
+def test_unused_capacity_reservation_every_datapoint_counts(points: List[float], expected: bool,
+                                                           series_cloudwatch: SeriesCloudWatch) -> None:
+    series_cloudwatch.series['UsedInstanceCount'] = points
+    assert run_owned('leftsize-unused-ec2-capacity-reservation', capacity_reservation()) is expected
+
+
+def dedicated_host(**extra: Any) -> Dict[str, Any]:
+    return dict({'HostId': 'h-0abc', 'OwnerId': ACCOUNT, 'State': 'available', 'AvailabilityZone': 'eu-west-1a',
+                 'HostProperties': {'InstanceType': 'm5.large', 'InstanceFamily': 'm5', 'Cores': 48, 'Sockets': 2},
+                 'Instances': [], 'AllocationTime': ago(30), 'AutoPlacement': 'off', 'Tags': []}, **extra)
+
+
+@pytest.mark.parametrize('label, extra, expected', [
+    ('empty host', {}, True),
+    ('no Instances key', {'Instances': None}, True),
+    ('empty Mac host', {'HostProperties': {'InstanceType': 'mac2.metal', 'InstanceFamily': 'mac2'}}, True),
+    ('empty host with a host reservation', {'HostReservationId': 'hr-1'}, True),
+    ('one instance', {'Instances': [{'InstanceId': 'i-1', 'InstanceType': 'm5.large', 'OwnerId': ACCOUNT}]}, False),
+    ('shared, owned by another account', {'OwnerId': '999999999999'}, False),
+    ('Mac host scrubbing (pending, not billed)', {'State': 'pending'}, False),
+    ('released', {'State': 'released'}, False),
+    ('under assessment', {'State': 'under-assessment'}, False),
+    ('on an Outpost', {'OutpostArn': 'arn:aws:outposts:eu-west-1:123456789012:outpost/op-1'}, False),
+])
+def test_unused_dedicated_host(label: str, extra: Dict[str, Any], expected: bool) -> None:
+    host = {k: v for k, v in dedicated_host(**extra).items() if v is not None}
+    assert run_owned('leftsize-unused-ec2-dedicated-host', host) is expected, label
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+    (timedelta(hours=23), False),  # inside the Mac 24-hour minimum allocation
+])
+def test_unused_dedicated_host_age_boundary(age: timedelta, expected: bool) -> None:
+    assert run_owned('leftsize-unused-ec2-dedicated-host', dedicated_host(AllocationTime=NOW - age)) is expected
+
+
+def redshift_cluster(**extra: Any) -> Dict[str, Any]:
+    return dict({'ClusterIdentifier': 'analytics', 'NodeType': 'ra3.xlplus', 'NumberOfNodes': 2,
+                 'ClusterStatus': 'available', 'ClusterCreateTime': ago(60), 'Tags': []}, **extra)
+
+
+@pytest.mark.parametrize('connections, extra, expected', [
+    (0.0, {}, True),
+    (1.0, {}, False),
+    (None, {}, False),  # no data: not reported
+    (0.0, {'ClusterStatus': 'paused'}, False),
+    (0.0, {'ClusterStatus': 'resizing'}, False),
+])
+def test_inactive_redshift(connections: Optional[float], extra: Dict[str, Any], expected: bool,
+                           cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['DatabaseConnections'] = connections
+    assert run('leftsize-inactive-redshift-cluster', redshift_cluster(**extra)) is expected
+
+
+def test_inactive_redshift_queries_the_cluster(cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['DatabaseConnections'] = 0.0
+    assert run('leftsize-inactive-redshift-cluster', redshift_cluster())
+    [call] = cloudwatch.calls
+    assert call['Namespace'] == 'AWS/Redshift' and call['Statistics'] == ['Maximum']
+    assert call['Dimensions'] == [{'Name': 'ClusterIdentifier', 'Value': 'analytics'}]
+    assert call['EndTime'] - call['StartTime'] == timedelta(days=14)
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=14, hours=-1), False),
+    (timedelta(days=14, hours=1), True),
+])
+def test_inactive_redshift_age_boundary(age: timedelta, expected: bool, cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['DatabaseConnections'] = 0.0
+    assert run('leftsize-inactive-redshift-cluster', redshift_cluster(ClusterCreateTime=NOW - age)) is expected
+
+
+@pytest.mark.parametrize('points, expected', [
+    ([0.0, 0.0], True),
+    ([3.0, 0.0], False),  # shrinking: connections stopped inside the window
+    ([0.0, 2.0], False),  # growing: someone connected recently
+])
+def test_inactive_redshift_every_datapoint_counts(points: List[float], expected: bool,
+                                                  series_cloudwatch: SeriesCloudWatch) -> None:
+    series_cloudwatch.series['DatabaseConnections'] = points
+    assert run('leftsize-inactive-redshift-cluster', redshift_cluster()) is expected
+
+
+def emr_cluster(created: timedelta = timedelta(days=30), state: str = 'WAITING', apps: Optional[List[str]] = None,
+                **extra: Any) -> Dict[str, Any]:
+    return dict({'Id': 'j-ABC123', 'Name': 'nightly-etl',
+                 'Status': {'State': state, 'Timeline': {'CreationDateTime': NOW - created}},
+                 'Applications': [{'Name': a} for a in (apps if apps is not None else ['Hadoop', 'Spark'])],
+                 'ClusterArn': f'arn:aws:elasticmapreduce:eu-west-1:{ACCOUNT}:cluster/j-ABC123', 'Tags': []}, **extra)
+
+
+@pytest.mark.parametrize('label, cluster, is_idle, expected', [
+    ('waiting, idle all week', emr_cluster(), 1.0, True),
+    ('running, idle all week', emr_cluster(state='RUNNING'), 1.0, True),
+    ('busy at least once', emr_cluster(), 0.0, False),
+    ('no data', emr_cluster(), None, False),
+    ('starting', emr_cluster(state='STARTING'), 1.0, False),
+    ('bootstrapping', emr_cluster(state='BOOTSTRAPPING'), 1.0, False),
+    ('HBase (serves without YARN jobs)', emr_cluster(apps=['Hadoop', 'HBase']), 1.0, False),
+    ('Trino', emr_cluster(apps=['Trino']), 1.0, False),
+    ('Presto', emr_cluster(apps=['Presto', 'Hive']), 1.0, False),
+    ('PrestoSQL', emr_cluster(apps=['PrestoSQL']), 1.0, False),
+    ('no applications listed', emr_cluster(apps=[]), 1.0, True),
+])
+def test_idle_emr(label: str, cluster: Dict[str, Any], is_idle: Optional[float], expected: bool,
+                  cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['IsIdle'] = is_idle
+    assert run('leftsize-idle-emr-cluster', cluster) is expected, label
+
+
+def test_idle_emr_queries_the_job_flow(cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['IsIdle'] = 1.0
+    assert run('leftsize-idle-emr-cluster', emr_cluster())
+    [call] = cloudwatch.calls
+    assert call['Namespace'] == 'AWS/ElasticMapReduce' and call['Statistics'] == ['Minimum']
+    assert call['Dimensions'] == [{'Name': 'JobFlowId', 'Value': 'j-ABC123'}]
+    assert call['EndTime'] - call['StartTime'] == timedelta(days=7)
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+])
+def test_idle_emr_age_boundary(age: timedelta, expected: bool, cloudwatch: FakeCloudWatch) -> None:
+    cloudwatch.values['IsIdle'] = 1.0
+    assert run('leftsize-idle-emr-cluster', emr_cluster(created=age)) is expected
+
+
+@pytest.mark.parametrize('points, expected', [
+    ([1.0, 1.0], True),
+    ([0.0, 1.0], False),  # went idle inside the window
+    ([1.0, 0.0], False),  # started working again
+])
+def test_idle_emr_every_datapoint_counts(points: List[float], expected: bool,
+                                         series_cloudwatch: SeriesCloudWatch) -> None:
+    series_cloudwatch.series['IsIdle'] = points
+    assert run('leftsize-idle-emr-cluster', emr_cluster()) is expected
+
+
+def workspace(last: Optional[timedelta], state: str = 'AVAILABLE', mode: str = 'ALWAYS_ON') -> Dict[str, Any]:
+    status: Dict[str, Any] = {'WorkspaceId': 'ws-abc123', 'ConnectionState': 'DISCONNECTED'}
+    if last is not None:
+        status['LastKnownUserConnectionTimestamp'] = NOW - last
+    return {'WorkspaceId': 'ws-abc123', 'UserName': 'jdoe', 'State': state, 'DirectoryId': 'd-1', 'BundleId': 'wsb-1',
+            'WorkspaceProperties': {'RunningMode': mode, 'ComputeTypeName': 'STANDARD'},
+            'c7n:ConnectionStatus': status}
+
+
+@pytest.mark.parametrize('label, ws, expected', [
+    ('AlwaysOn, last login 45 days ago', workspace(timedelta(days=45)), True),
+    ('AutoStop, stopped, last login 90 days ago', workspace(timedelta(days=90), 'STOPPED', 'AUTO_STOP'), True),
+    ('last login 3 days ago', workspace(timedelta(days=3)), False),
+    ('never connected (no creation date to age it)', workspace(None), False),
+    ('suspended', workspace(timedelta(days=90), 'SUSPENDED'), False),
+    ('terminating', workspace(timedelta(days=90), 'TERMINATING'), False),
+    ('error', workspace(timedelta(days=90), 'ERROR'), False),
+])
+def test_inactive_workspace(label: str, ws: Dict[str, Any], expected: bool) -> None:
+    assert run('leftsize-inactive-workspace', ws) is expected, label
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=30, hours=-1), False),
+    (timedelta(days=30, hours=1), True),
+])
+def test_inactive_workspace_boundary(age: timedelta, expected: bool) -> None:
+    assert run('leftsize-inactive-workspace', workspace(age)) is expected
+
+
+def test_inactive_workspace_reads_connection_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    import c7n.resources.workspaces as workspaces_module
+
+    class FakeWorkSpaces:
+        def __init__(self) -> None:
+            self.calls: List[List[str]] = []
+
+        def describe_workspaces_connection_status(self, WorkspaceIds: List[str]) -> Dict[str, Any]:
+            self.calls.append(list(WorkspaceIds))
+            return {'WorkspacesConnectionStatus': [
+                {'WorkspaceId': 'ws-old', 'LastKnownUserConnectionTimestamp': ago(60)},
+                {'WorkspaceId': 'ws-new', 'LastKnownUserConnectionTimestamp': ago(1)},
+                {'WorkspaceId': 'ws-never'}]}
+
+    client = FakeWorkSpaces()
+
+    class Session:
+        def client(self, name: str) -> FakeWorkSpaces:
+            assert name == 'workspaces'
+            return client
+
+    monkeypatch.setattr(workspaces_module, 'local_session', lambda factory: Session())
+    manager = Policy(DOCS['leftsize-inactive-workspace'], Config.empty(region='eu-west-1')).resource_manager
+    found = manager.filter_resources([{'WorkspaceId': w, 'State': 'AVAILABLE'}
+                                      for w in ('ws-old', 'ws-new', 'ws-never', 'ws-missing')])
+    assert [w['WorkspaceId'] for w in found] == ['ws-old']
+    assert sorted(client.calls[0]) == ['ws-missing', 'ws-never', 'ws-new', 'ws-old']
