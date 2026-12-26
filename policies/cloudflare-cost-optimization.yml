@@ -64,10 +64,11 @@ policies:
       a head sampling rate of 1 (100%) and at least 10 million requests in
       the last 7 days.
 
-      From December 1, 2026 Workers Observability is billed by volume:
+      Since December 1, 2026 Workers Observability is billed by volume:
       50 GB of ingested logs per month included on Workers Paid, then
-      $0.25/GB, plus storage beyond 10 GB-month at $0.10/GB-month. Logging
-      every request of a busy Worker is the main driver.
+      $0.25/GB, plus storage beyond the 10 GB-month included at
+      $0.10/GB-month. Logging every request of a busy Worker is the main
+      driver.
 
       Fix: lower `head_sampling_rate` in the Worker's observability settings
       (e.g. 0.01 to 0.1), keep logging errors in full through tail Workers

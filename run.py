@@ -2513,8 +2513,6 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
                            'enabled': ['enabled'], 'originCount': ['leftsize.originCount'],
                            'referrers': ['leftsize.referrers[]'],
                            'origins': ['origins[].address'], 'monitorId': ['monitor']},
-    'cloudflare.ai-model': {'modelId': ['modelId'], 'accountId': ['account.id'], 'requests': ['requests'],
-                            'requestSources': ['requestSources[]'], 'usageDays': ['days']},
     'cloudflare.certificate': {'certificateId': ['id'], 'certificateKind': ['kind'],
                                'hostnames': ['hostnames[]'], 'expiresOn': ['expires_on'],
                                'issuer': ['issuer'], 'status': ['status'],
