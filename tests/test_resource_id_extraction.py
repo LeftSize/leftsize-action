@@ -211,8 +211,8 @@ class TestVpcIdOnOtherResources:
         assert extract_resource_id(vpc, config) == 'arn:aws:ec2:eu-west-1::vpc/vpc-1'
 
 
-class TestAzureNonProductionTierResources:
-    """Azure resources carry their ARM ID in `id`; the non-production tier rules (#35) rely on it."""
+class TestAzureRuleResourceIds:
+    """Azure resources carry their ARM ID in `id`; the non-production tier (#35) and storage, disk and network (#36) rules rely on it."""
 
     @pytest.mark.parametrize("provider_path", [
         "Microsoft.ApiManagement/service/apim-dev",
@@ -220,6 +220,11 @@ class TestAzureNonProductionTierResources:
         "Microsoft.DBforPostgreSQL/flexibleServers/pg-dev",
         "Microsoft.DocumentDB/databaseAccounts/cosmos-dev",
         "Microsoft.Search/searchServices/search-dev",
+        "Microsoft.Compute/snapshots/snap-1",
+        "Microsoft.Storage/storageAccounts/stshopdev",
+        "Microsoft.Network/applicationGateways/agw-shop",
+        "Microsoft.Compute/virtualMachines/vm-db-1",
+        "Microsoft.Sql/servers/sql-shop-dev/databases/shopdb",
     ])
     def test_arm_id_is_used(self, provider_path):
         rid = f"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-dev/providers/{provider_path}"
