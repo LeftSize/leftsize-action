@@ -2005,6 +2005,78 @@ def _s3_public_block_gaps(resources: List[Dict[str, Any]], config: Dict[str, Any
     return kept
 
 
+def _snapshot_source_id(snapshot: Dict[str, Any]) -> Optional[Tuple[str, Optional[str]]]:
+    """Identity of the disk (or snapshot) a snapshot was copied from: (lower-case ARM ID,
+    sourceUniqueId); None when imported. A disk deleted and recreated under the same name keeps
+    its ARM ID but gets a new sourceUniqueId, and its snapshots never share data with the old
+    disk's. sourceUniqueId is None when the API doesn't return it."""
+    creation = (snapshot.get('properties') or {}).get('creationData') or {}
+    source = creation.get('sourceResourceId')
+    if not isinstance(source, str) or not source:
+        return None
+    unique = creation.get('sourceUniqueId')
+    return source.lower(), (unique.lower() if isinstance(unique, str) and unique else None)
+
+
+def _full_snapshots_worth_converting(resources: List[Dict[str, Any]], config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """leftsize-snapshot-full-not-incremental: of the full snapshots the policy matched (7+ days
+    old), keep those that cost more than incremental snapshots would. Both are billed on used
+    size, so a lone full snapshot on Standard HDD costs about what a first incremental one
+    does. Kept: full snapshots on Premium storage (~3x the Standard HDD price), and every full
+    snapshot of a source disk that has 2+ of them in this scan (each holds a complete copy).
+    A source disk is its ARM ID plus sourceUniqueId, so snapshots of a deleted and recreated
+    disk don't count as siblings. Annotates c7n:leftsize-full-snapshots-of-source with that count."""
+    per_source: Dict[Tuple[str, Optional[str]], int] = {}
+    for snapshot in resources:
+        source = _snapshot_source_id(snapshot)
+        if source:
+            per_source[source] = per_source.get(source, 0) + 1
+    kept = []
+    for snapshot in resources:
+        source = _snapshot_source_id(snapshot)
+        count = per_source[source] if source else 0
+        if source:
+            snapshot['c7n:leftsize-full-snapshots-of-source'] = count
+        sku = str((snapshot.get('sku') or {}).get('name') or '')
+        if sku.startswith('Premium') or count >= 2:
+            kept.append(snapshot)
+    return kept
+
+
+# Each instance in an Application Gateway v2 autoscale minimum reserves (and bills) 10 capacity units
+APP_GATEWAY_CU_PER_INSTANCE = 10
+# Hourly CapacityUnits averages needed before the peak is trusted (14 of the 30 days)
+APP_GATEWAY_MIN_HOURS_OF_DATA = 14 * 24
+
+
+def _app_gateways_min_above_peak(resources: List[Dict[str, Any]], config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """leftsize-app-gateway-min-capacity-high: keep gateways whose autoscale minimum is above
+    what the busiest hour of the window needed.
+
+    Takes the MAX of the hourly averages of CapacityUnits the policy's metric filter fetched
+    (30 days): the minimum must cover the peak, not the typical hour, and capacity units are
+    billed per hour. A gateway whose traffic grew recently has that growth in its peak; one
+    whose traffic shrank is judged on its older, higher peak (conservative). Instances needed
+    at the peak = ceil(peak / 10), at least 1. Kept when minCapacity > that; annotates
+    c7n:leftsize-capacity with the peak, the suggested minimum and the hours of data."""
+    import math
+    kept = []
+    for gateway in resources:
+        minimum = ((gateway.get('properties') or {}).get('autoscaleConfiguration') or {}).get('minCapacity')
+        if not isinstance(minimum, int) or isinstance(minimum, bool):
+            continue
+        values = _azure_metric_values(gateway, 'CapacityUnits')
+        if len(values) < APP_GATEWAY_MIN_HOURS_OF_DATA:
+            continue
+        peak = max(values)
+        needed = max(1, math.ceil(peak / APP_GATEWAY_CU_PER_INSTANCE))
+        if minimum > needed:
+            gateway['c7n:leftsize-capacity'] = {'peakCapacityUnits': round(peak, 1),
+                                                'suggestedMinCapacity': needed, 'hoursOfData': len(values)}
+            kept.append(gateway)
+    return kept
+
+
 # Checks Custodian filters can't express, applied to a policy's matches after the run
 POLICY_POST_FILTERS = {
     'leftsize-inactive-eks-cluster': _eks_without_compute,
@@ -2014,6 +2086,10 @@ POLICY_POST_FILTERS = {
     'leftsize-rds-multiaz-nonprod': _non_production_only,
     'leftsize-aks-dev-clusters-always-running': _non_production_only,
     'leftsize-sql-business-critical-nonprod': _non_production_only,
+    'leftsize-storage-geo-redundant-nonprod': _non_production_only,
+    'leftsize-sql-backup-geo-redundant-nonprod': _non_production_only,
+    'leftsize-snapshot-full-not-incremental': _full_snapshots_worth_converting,
+    'leftsize-app-gateway-min-capacity-high': _app_gateways_min_above_peak,
     # Non-production first: it needs no API calls and leaves fewer VMs for the schedule lookup
     'leftsize-vm-scheduled-shutdown-missing':
         lambda resources, config: _vms_without_shutdown_schedule(_non_production_only(resources, config), config),
@@ -2396,19 +2472,32 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'aws.cloudsearch': {'searchInstanceType': ['SearchInstanceType']},
     'aws.readiness-check': {'resourceSet': ['ResourceSet']},
     # --- Azure ---
-    'azure.storage': {'kind': ['kind']},
+    'azure.storage': {'kind': ['kind'], 'skuName': ['sku.name'],
+                      'primaryLocation': ['properties.primaryLocation'],
+                      'secondaryLocation': ['properties.secondaryLocation'],
+                      'hierarchicalNamespace': ['properties.isHnsEnabled']},
     'azure.disk': {'osType': ['properties.osType']},
     'azure.vm': {'osDiskName': ['properties.storageProfile.osDisk.name'],
                  'osDiskId': ['properties.storageProfile.osDisk.managedDisk.id'],
                  'osDiskSize': ['properties.storageProfile.osDisk.diskSizeGB'],
                  'osDiskSku': ['properties.storageProfile.osDisk.managedDisk.storageAccountType'],
-                 'osType': ['properties.storageProfile.osDisk.osType']},
+                 'osType': ['properties.storageProfile.osDisk.osType'],
+                 'vmSize': ['properties.hardwareProfile.vmSize'],
+                 'ultraSSDEnabled': ['properties.additionalCapabilities.ultraSSDEnabled'],
+                 'dataDiskSkus': ['properties.storageProfile.dataDisks[].managedDisk.storageAccountType'],
+                 'zones': ['zones[]']},
     'azure.sql-database': {'databaseName': ['name'], 'currentSku': ['sku.name'], 'skuName': ['sku.name'],
-                           'skuTier': ['sku.tier'], 'capacity': ['sku.capacity']},
+                           'skuTier': ['sku.tier'], 'capacity': ['sku.capacity'],
+                           'requestedBackupStorageRedundancy': ['properties.requestedBackupStorageRedundancy'],
+                           'currentBackupStorageRedundancy': ['properties.currentBackupStorageRedundancy'],
+                           'elasticPoolId': ['properties.elasticPoolId']},
     'azure.sqlserver': {'serverName': ['name']},
     'azure.keyvault': {'vaultName': ['name']},
     'azure.snapshot': {'diskSizeGB': ['properties.diskSizeGB'], 'timeCreated': ['properties.timeCreated'],
-                       'skuName': ['sku.name'], 'incremental': ['properties.incremental']},
+                       'skuName': ['sku.name'], 'incremental': ['properties.incremental'],
+                       'sourceResourceId': ['properties.creationData.sourceResourceId'],
+                       'createOption': ['properties.creationData.createOption'],
+                       'fullSnapshotsOfSource': ['c7n:leftsize-full-snapshots-of-source']},
     'azure.vmss': {'vmSize': ['sku.name'], 'capacity': ['sku.capacity'],
                    'orchestrationMode': ['properties.orchestrationMode'],
                    'upgradePolicyMode': ['properties.upgradePolicy.mode']},
@@ -2429,7 +2518,13 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
         'wafMode': ['properties.webApplicationFirewallConfiguration.firewallMode'],
         'wafRuleSetType': ['properties.webApplicationFirewallConfiguration.ruleSetType'],
         'wafRuleSetVersion': ['properties.webApplicationFirewallConfiguration.ruleSetVersion'],
-        'firewallPolicyId': ['properties.firewallPolicy.id']},
+        'firewallPolicyId': ['properties.firewallPolicy.id'],
+        'skuTier': ['properties.sku.tier'],
+        'minCapacity': ['properties.autoscaleConfiguration.minCapacity'],
+        'maxCapacity': ['properties.autoscaleConfiguration.maxCapacity'],
+        'peakCapacityUnits': ['c7n:leftsize-capacity.peakCapacityUnits'],
+        'suggestedMinCapacity': ['c7n:leftsize-capacity.suggestedMinCapacity'],
+        'hoursOfData': ['c7n:leftsize-capacity.hoursOfData']},
     'azure.front-door': {'enabledState': ['properties.enabledState'],
                          'frontendHostNames': ['properties.frontendEndpoints[].properties.hostName'],
                          'resourceState': ['properties.resourceState']},
@@ -2644,14 +2739,23 @@ def _avg_cpu_percent(resource: Dict[str, Any]) -> Optional[float]:
     return None
 
 
-def _azure_metric_average(resource: Dict[str, Any], metric: str) -> Optional[float]:
-    """Average of the values an Azure `metric` filter fetched (c7n:metrics annotation, keyed by "<metric>, ...")."""
+def _azure_metric_values(resource: Dict[str, Any], metric: str) -> List[float]:
+    """Numeric values an Azure `metric` filter fetched (c7n:metrics annotation, keyed by
+    "<metric>, ..."); empty intervals (None) and anything that isn't an int or float
+    (bools, strings) are left out."""
     for key, entry in (resource.get('c7n:metrics') or {}).items():
         if key.split(',')[0] == metric and isinstance(entry, dict):
-            values = [v for v in entry.get('measurement') or [] if isinstance(v, (int, float))]
+            values = [v for v in entry.get('measurement') or []
+                      if isinstance(v, (int, float)) and not isinstance(v, bool)]
             if values:
-                return round(sum(values) / len(values), 1)
-    return None
+                return values
+    return []
+
+
+def _azure_metric_average(resource: Dict[str, Any], metric: str) -> Optional[float]:
+    """Average of the values an Azure `metric` filter fetched (c7n:metrics annotation, keyed by "<metric>, ...")."""
+    values = _azure_metric_values(resource, metric)
+    return round(sum(values) / len(values), 1) if values else None
 
 
 def _aks_avg_node_cpu(resource: Dict[str, Any]) -> Optional[float]:
@@ -2726,7 +2830,46 @@ def _openai_retirement_date(resource: Dict[str, Any]) -> Optional[str]:
     return min(dates) if dates else None
 
 
+# Geo-redundant storage SKU -> the same SKU without geo-replication (a SKU change, no conversion)
+STORAGE_GEO_TO_LOCAL_SKU = {'Standard_GRS': 'Standard_LRS', 'Standard_RAGRS': 'Standard_LRS',
+                            'Standard_GZRS': 'Standard_ZRS', 'Standard_RAGZRS': 'Standard_ZRS'}
+
+
+def _storage_target_sku(resource: Dict[str, Any]) -> Optional[str]:
+    return STORAGE_GEO_TO_LOCAL_SKU.get((resource.get('sku') or {}).get('name'))
+
+
+def _snapshot_source_name(resource: Dict[str, Any]) -> Optional[str]:
+    source = ((resource.get('properties') or {}).get('creationData') or {}).get('sourceResourceId')
+    if not isinstance(source, str) or not source:
+        return None
+    return source.rstrip('/').rsplit('/', 1)[-1] or None
+
+
+def _app_gateway_unused_reserved_cu(resource: Dict[str, Any]) -> Optional[int]:
+    """Capacity units the autoscale minimum reserves above what the 30-day peak needed
+    ((minCapacity - suggested minimum) x 10); set only for gateways the rule kept."""
+    minimum = ((resource.get('properties') or {}).get('autoscaleConfiguration') or {}).get('minCapacity')
+    suggested = (resource.get('c7n:leftsize-capacity') or {}).get('suggestedMinCapacity')
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (minimum, suggested)) or minimum <= suggested:
+        return None
+    return (minimum - suggested) * APP_GATEWAY_CU_PER_INSTANCE
+
+
+def _sql_max_size_gb(resource: Dict[str, Any]) -> Optional[float]:
+    """Maximum data size in GB as Azure SQL shows it (binary: 32 GB = 34359738368 bytes). PITR
+    backup storage up to this size is free; only the rest is billed."""
+    size = (resource.get('properties') or {}).get('maxSizeBytes')
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        return None
+    return round(size / 2 ** 30, 1)
+
+
 RESOURCE_FIELD_BUILDERS: Dict[str, Dict[str, Any]] = {
+    'azure.storage': {'targetSku': _storage_target_sku},
+    'azure.snapshot': {'sourceName': _snapshot_source_name},
+    'azure.application-gateway': {'unusedReservedCapacityUnits': _app_gateway_unused_reserved_cu},
+    'azure.sql-database': {'maxSizeGB': _sql_max_size_gb},
     'azure.cognitiveservice': {'retiringDeployments': _openai_retiring_deployments,
                                'retirementDate': _openai_retirement_date,
                                'retiringDeploymentCount': lambda r: len(r.get('c7n:retiring-deployments') or []) or None},

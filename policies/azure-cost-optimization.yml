@@ -944,3 +944,191 @@ policies:
       category: cost-optimization
       severity: low
       tier: free
+
+  # --- Storage, disk and network configuration (PointFive batch 2, LeftSize/leftsize-action#36) ---
+
+  - name: leftsize-snapshot-full-not-incremental
+    description: |
+      Find managed disk snapshots (7+ days old) stored as full snapshots that would cost
+      less as incremental snapshots.
+
+      Snapshots are billed on used size. Full snapshots can be stored on Premium SSD
+      (about $0.145/GB-month in westeurope) and every full snapshot of a disk holds a
+      complete copy; incremental snapshots are always stored on Standard HDD (about
+      $0.05/GB-month) and each one after the first holds only the changes since the
+      previous one (Azure Retail Prices API, December 2026). A lone full snapshot on
+      Standard HDD costs about the same as a first incremental one, so it is only
+      reported when it is on Premium storage or when the same disk has two or more full
+      snapshots of 7+ days (run.py _full_snapshots_worth_converting). A full snapshot
+      can't become incremental, but a Premium one can move to Standard HDD in place
+      (`az snapshot update --sku Standard_LRS`, same point in time, about a third of the
+      price); for a series of full snapshots the saving comes from taking the next ones as
+      incremental snapshots of the disk and deleting the full ones when they are no longer
+      needed.
+
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-incremental-snapshots
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-understand-billing#snapshot-billing
+    resource: azure.snapshot
+    filters:
+      - type: value
+        key: 'properties.incremental'
+        value: false
+      # Older than 7 days: skips short-lived snapshots taken around a change
+      - type: value
+        key: 'properties.timeCreated'
+        op: ge
+        value_type: age
+        value: 7
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-storage-geo-redundant-nonprod
+    description: |
+      Find non-production storage accounts with geo-redundant replication (GRS, RA-GRS,
+      GZRS or RA-GZRS).
+
+      Geo-redundancy keeps a second copy in the paired region: Hot block blob data costs
+      about $0.0392/GB-month on GRS and $0.049 on RA-GRS against $0.0196 on LRS, and
+      $0.046/$0.0575 on GZRS/RA-GZRS against $0.024 on ZRS (westeurope, first 50 TB,
+      Azure Retail Prices API, December 2026); every write also pays geo-replication data
+      transfer ($0.02/GB). GRS and RA-GRS move to LRS, and GZRS and RA-GZRS to ZRS, with
+      `az storage account update --sku` (no downtime, no charge; the secondary copy is
+      deleted, and an account that had read access is billed as RA-GRS for 30 more days).
+      Premium accounts are never geo-redundant and aren't matched.
+
+      Reference: https://learn.microsoft.com/en-us/azure/storage/common/redundancy-migration
+      Reference: https://azure.microsoft.com/pricing/details/storage/blobs/
+    resource: azure.storage
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['Standard_GRS', 'Standard_RAGRS', 'Standard_GZRS', 'Standard_RAGZRS']
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-app-gateway-min-capacity-high
+    description: |
+      Find running Application Gateway v2 (Standard_v2, WAF_v2) gateways whose autoscale
+      minimum instance count reserves more capacity than the busiest hour of the last 30
+      days used.
+
+      Each instance in the autoscale minimum reserves 10 capacity units, billed every hour
+      whether used or not: about $58/month per instance on Standard_v2 and $105 on WAF_v2
+      (westeurope, $0.008 and $0.0144 per capacity unit-hour, Azure Retail Prices API,
+      December 2026). The policy fetches the hourly average of Current Capacity Units
+      (CapacityUnits) for 30 days; run.py (_app_gateways_min_above_peak) takes the highest
+      hour, needs 14+ days of data, and keeps a gateway when its minimum is above what that
+      peak needs (ceil(peak / 10) instances, at least 1). Minimum 0 or 1 is never matched.
+      `az network application-gateway update --min-capacity` lowers it without downtime.
+
+      Reference: https://learn.microsoft.com/en-us/azure/application-gateway/understanding-pricing
+      Reference: https://learn.microsoft.com/en-us/azure/application-gateway/application-gateway-autoscaling-zone-redundant
+    resource: azure.application-gateway
+    filters:
+      - type: value
+        key: 'properties.sku.tier'
+        op: in
+        value: ['Standard_v2', 'WAF_v2']
+      - type: value
+        key: 'properties.autoscaleConfiguration.minCapacity'
+        op: ge
+        value: 2
+      - type: value
+        key: 'properties.provisioningState'
+        value: 'Succeeded'
+      # A stopped gateway isn't billed
+      - type: value
+        key: 'properties.operationalState'
+        value: 'Running'
+      # Fetches the hourly averages (always passes; run.py compares the peak with the
+      # minimum). No data means no match.
+      - type: metric
+        metric: 'CapacityUnits'
+        aggregation: 'average'
+        interval: 'PT1H'
+        timeframe: 720
+        op: ge
+        threshold: 0
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-vm-ultra-ssd-enabled-unused
+    description: |
+      Find running VMs with Ultra Disk compatibility enabled but no Ultra Disk attached.
+
+      Azure charges a reservation fee per vCPU while Ultra Disk compatibility is enabled
+      on a VM without an attached Ultra Disk: about $0.0078 per vCPU-hour in westeurope,
+      ~$23/month for a 4-vCPU VM (Azure Retail Prices API, December 2026). The fee is
+      based on all vCPUs, also for constrained-core sizes. Turning compatibility off needs
+      the VM deallocated (`az vm deallocate`, `az vm update --ultra-ssd-enabled false`,
+      `az vm start`), so it means downtime.
+
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-types#ultra-disk-vm-reservation-fee
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-enable-ultra-ssd
+    resource: azure.vm
+    filters:
+      - type: value
+        key: 'properties.additionalCapabilities.ultraSSDEnabled'
+        value: true
+      - not:
+          - type: value
+            key: 'properties.storageProfile.dataDisks[].managedDisk.storageAccountType'
+            op: contains
+            value: 'UltraSSD_LRS'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-sql-backup-geo-redundant-nonprod
+    description: |
+      Find non-production Azure SQL databases whose backups are stored geo-redundant
+      (requestedBackupStorageRedundancy Geo or GeoZone).
+
+      Geo-redundant (RA-GRS) backup storage costs twice locally or zone-redundant storage:
+      PITR backups beyond the free amount (equal to the database's maximum data size) about
+      $0.238 against $0.119/GB-month, and long-term retention backups $0.0595 against
+      $0.0298 (westeurope, Azure Retail Prices API, December 2026). Geo-redundant backups
+      are the default. `az sql db update --backup-storage-redundancy Local` (or Zone)
+      applies to future backups (may take up to 48 hours) and turns off geo-restore.
+      Only vCore General Purpose and Business Critical databases are matched: DTU
+      databases have PITR backup storage included in their price (only LTR is billed),
+      and Hyperscale (fixed at creation) and Basic can't be changed. master and
+      geo-secondaries are skipped too.
+
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-change-settings
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-overview#backup-storage-costs
+      Reference: https://azure.microsoft.com/pricing/details/azure-sql-database/single/
+    resource: azure.sql-database
+    filters:
+      - type: value
+        key: 'properties.requestedBackupStorageRedundancy'
+        op: in
+        value: ['Geo', 'GeoZone']
+      - type: value
+        key: 'name'
+        op: ne
+        value: 'master'
+      - type: value
+        key: 'sku.tier'
+        op: in
+        value: ['GeneralPurpose', 'BusinessCritical']
+      - type: value
+        key: 'properties.secondaryType'
+        value: absent
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free

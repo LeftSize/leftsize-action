@@ -78,6 +78,79 @@ class TestExtractResourceFields:
         r = {"sku": {"name": "Standard"}, "properties": {"scaleUnits": 2}}
         assert extract_resource_fields(r, "azure.bastion-host") == {"skuName": "Standard", "scaleUnits": 2}
 
+    def test_snapshot_source_and_sibling_count(self):
+        src = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/disks/data-disk-1"
+        r = {"sku": {"name": "Standard_LRS"}, "c7n:leftsize-full-snapshots-of-source": 3,
+             "properties": {"diskSizeGB": 256, "incremental": False, "timeCreated": "2026-11-01T00:00:00Z",
+                            "creationData": {"createOption": "Copy", "sourceResourceId": src}}}
+        assert extract_resource_fields(r, "azure.snapshot") == {
+            "diskSizeGB": 256, "timeCreated": "2026-11-01T00:00:00Z", "skuName": "Standard_LRS",
+            "incremental": False, "sourceResourceId": src, "createOption": "Copy",
+            "fullSnapshotsOfSource": 3, "sourceName": "data-disk-1"}
+
+    def test_snapshot_without_source(self):
+        f = extract_resource_fields({"properties": {"creationData": {"createOption": "Import"}}}, "azure.snapshot")
+        assert "sourceName" not in f and "sourceResourceId" not in f
+
+    def test_storage_target_sku_drops_only_geo_replication(self):
+        expected = {"Standard_GRS": "Standard_LRS", "Standard_RAGRS": "Standard_LRS",
+                    "Standard_GZRS": "Standard_ZRS", "Standard_RAGZRS": "Standard_ZRS"}
+        for sku, target in expected.items():
+            assert extract_resource_fields({"sku": {"name": sku}}, "azure.storage")["targetSku"] == target
+        for sku in ("Standard_LRS", "Standard_ZRS", "Premium_LRS"):
+            assert "targetSku" not in extract_resource_fields({"sku": {"name": sku}}, "azure.storage")
+
+    def test_storage_geo_fields(self):
+        r = {"kind": "StorageV2", "sku": {"name": "Standard_RAGRS"},
+             "properties": {"primaryLocation": "westeurope", "secondaryLocation": "northeurope", "isHnsEnabled": False}}
+        assert extract_resource_fields(r, "azure.storage") == {
+            "kind": "StorageV2", "skuName": "Standard_RAGRS", "primaryLocation": "westeurope",
+            "secondaryLocation": "northeurope", "hierarchicalNamespace": False, "targetSku": "Standard_LRS"}
+
+    def test_app_gateway_capacity_fields(self):
+        r = {"properties": {"sku": {"name": "WAF_v2", "tier": "WAF_v2"}, "operationalState": "Running",
+                            "autoscaleConfiguration": {"minCapacity": 5, "maxCapacity": 10}},
+             "c7n:leftsize-capacity": {"peakCapacityUnits": 12.3, "suggestedMinCapacity": 2, "hoursOfData": 720}}
+        f = extract_resource_fields(r, "azure.application-gateway")
+        assert {k: f[k] for k in ("skuTier", "minCapacity", "maxCapacity", "peakCapacityUnits",
+                                  "suggestedMinCapacity", "hoursOfData", "unusedReservedCapacityUnits")} == {
+            "skuTier": "WAF_v2", "minCapacity": 5, "maxCapacity": 10, "peakCapacityUnits": 12.3,
+            "suggestedMinCapacity": 2, "hoursOfData": 720, "unusedReservedCapacityUnits": 30}
+
+    def test_app_gateway_unused_capacity_needs_both_values(self):
+        def unused(minimum, capacity):
+            r = {"properties": {"autoscaleConfiguration": {"minCapacity": minimum}}}
+            if capacity is not None:
+                r["c7n:leftsize-capacity"] = capacity
+            return extract_resource_fields(r, "azure.application-gateway").get("unusedReservedCapacityUnits")
+        assert unused(3, None) is None
+        assert unused(3, {"suggestedMinCapacity": 3}) is None
+        assert unused(3, {"suggestedMinCapacity": "1"}) is None
+        assert unused(True, {"suggestedMinCapacity": 1}) is None
+        assert unused(3, {"suggestedMinCapacity": 2}) == 10
+
+    def test_vm_ultra_fields(self):
+        r = {"zones": ["2"], "properties": {
+            "hardwareProfile": {"vmSize": "Standard_E8s_v5"}, "additionalCapabilities": {"ultraSSDEnabled": True},
+            "storageProfile": {"dataDisks": [{"managedDisk": {"storageAccountType": "Premium_LRS"}},
+                                             {"managedDisk": {"storageAccountType": "PremiumV2_LRS"}}]}}}
+        f = extract_resource_fields(r, "azure.vm")
+        assert (f["vmSize"], f["ultraSSDEnabled"], f["dataDiskSkus"], f["zones"]) == (
+            "Standard_E8s_v5", True, "Premium_LRS, PremiumV2_LRS", "2")
+
+    def test_sql_backup_redundancy_fields(self):
+        r = {"name": "shopdb", "sku": {"name": "GP_Gen5_2", "tier": "GeneralPurpose", "capacity": 2},
+             "properties": {"requestedBackupStorageRedundancy": "Geo", "currentBackupStorageRedundancy": "Geo",
+                            "maxSizeBytes": 34359738368}}
+        f = extract_resource_fields(r, "azure.sql-database")
+        assert (f["requestedBackupStorageRedundancy"], f["currentBackupStorageRedundancy"], f["maxSizeGB"]) == (
+            "Geo", "Geo", 32.0)
+
+    def test_sql_max_size_guards(self):
+        for size in (None, 0, -1, "34359738368", True):
+            assert "maxSizeGB" not in extract_resource_fields({"properties": {"maxSizeBytes": size}},
+                                                              "azure.sql-database"), size
+
     def test_webapp_runtime_from_configuration_annotation(self):
         r = {"c7n:configuration": {"linuxFxVersion": "DOTNET|8.0"}}
         assert extract_resource_fields(r, "azure.webapp") == {"runtime": "DOTNET|8.0"}
@@ -411,3 +484,22 @@ class TestPricingFields:
     def test_aks_node_pool_sizes_incomplete(self):
         aks = {'properties': {'agentPoolProfiles': [{'name': 'p', 'vmSize': 'Standard_B2ms'}]}}
         assert 'nodePoolSizes' not in extract_resource_fields(aks, 'azure.aks')
+
+
+class TestAzureMetricValues:
+    """c7n:metrics measurements: numbers only (None = empty interval, bools aren't values)."""
+
+    def test_values_skip_none_and_bools(self):
+        r = {"c7n:metrics": {"CapacityUnits, average, 720.0, 1:00:00, None":
+                             {"measurement": [1.5, None, True, False, 3, "4"]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == [1.5, 3]
+        assert run._azure_metric_average(r, "CapacityUnits") == 2.2
+
+    def test_only_bools_count_as_no_data(self):
+        r = {"c7n:metrics": {"CapacityUnits, average": {"measurement": [True, False]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == []
+        assert run._azure_metric_average(r, "CapacityUnits") is None
+
+    def test_other_metric_is_ignored(self):
+        r = {"c7n:metrics": {"CapacityUnitsX, average": {"measurement": [5.0]}}}
+        assert run._azure_metric_values(r, "CapacityUnits") == []
