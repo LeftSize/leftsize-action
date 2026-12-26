@@ -1061,10 +1061,11 @@ policies:
       replica or more than one partition.
 
       Dedicated services are billed per search unit (replicas x partitions): 2 replicas
-      x 2 partitions costs four times a 1 x 1 service. A second replica only buys query
-      availability (SLA needs 2 replicas for reads, 3 for reads and writes) and extra
-      partitions only storage and indexing throughput. Free and Serverless services have
-      no replicas or partitions to scale and are not flagged.
+      x 2 partitions costs four times a 1 x 1 service. Extra replicas buy query
+      availability (SLA needs 2 replicas for reads, 3 for reads and writes) and query
+      throughput (queries per second), so check the query load before scaling down;
+      extra partitions only buy storage and indexing throughput. Free and Serverless
+      services have no replicas or partitions to scale and are not flagged.
 
       Reference: https://learn.microsoft.com/en-us/azure/search/search-capacity-planning
       Reference: https://azure.microsoft.com/pricing/details/search/
