@@ -37,6 +37,8 @@ def fake_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
         m = resource.get('_metrics', {}).get(self.metric)
         if self.no_data_action == 'to_zero':
             m = [0] if m is None else [0 if v is None else v for v in m]
+        # Like _write_metric_to_resource: run.py post-filters read the c7n:metrics annotation
+        resource.setdefault('c7n:metrics', {})[self._get_metrics_cache_key()] = {'measurement': m}
         return m
 
     def process(self: MetricFilter, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
@@ -48,6 +50,9 @@ def fake_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
 
 ENVIRONMENT_RULES = {'leftsize-vm-scheduled-shutdown-missing', 'leftsize-sql-business-critical-nonprod',
                      'leftsize-aks-dev-clusters-always-running'}
+# Other rules whose matches run.py filters further (POLICY_POST_FILTERS)
+POST_FILTERED_RULES = {'leftsize-storage-geo-redundant-nonprod', 'leftsize-sql-backup-geo-redundant-nonprod',
+                       'leftsize-snapshot-full-not-incremental', 'leftsize-app-gateway-min-capacity-high'}
 
 
 @pytest.fixture(autouse=True)
@@ -55,16 +60,20 @@ def no_shutdown_schedules(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, '_azure_shutdown_schedule_targets', lambda subscription_id, client=None: set())
 
 
-def matches(name: str, resource: Dict[str, Any]) -> bool:
+def matched_resources(name: str, resources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     manager = Policy(DOCS[name], Config.empty(region='westeurope')).resource_manager
     manager.get_client = lambda *a, **k: None
     base = {'id': '/subscriptions/s/resourceGroups/rg/providers/X/y/r1', 'name': 'r1',
             'resourceGroup': 'rg', 'location': 'westeurope'}
-    matched = manager.filter_resources([dict(base, **resource)])
-    if name in ENVIRONMENT_RULES:
-        # Environment is decided by the runner after Custodian (run.py classify_environment)
+    matched = manager.filter_resources([dict(base, **resource) for resource in resources])
+    if name in ENVIRONMENT_RULES | POST_FILTERED_RULES:
+        # Environment and other cross-resource checks are decided by the runner after Custodian
         matched = runner.POLICY_POST_FILTERS[name](matched, {'cloud_provider': 'azure'})
-    return bool(matched)
+    return matched
+
+
+def matches(name: str, resource: Dict[str, Any]) -> bool:
+    return bool(matched_resources(name, [resource]))
 
 
 def ago(days: int) -> str:
@@ -113,6 +122,60 @@ def aks(*pools: Dict[str, Any], power: str = 'Running', **tags: str) -> Dict[str
     return {'properties': {'powerState': {'code': power}, 'agentPoolProfiles': list(pools)}, 'tags': tags}
 
 
+def snapshot(sku: str = 'Standard_LRS', incremental: Optional[bool] = False, days: int = 30,
+             source: Optional[str] = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/disks/d1',
+             **extra: Any) -> Dict[str, Any]:
+    props: Dict[str, Any] = {'timeCreated': ago(days), 'diskSizeGB': 128,
+                             'creationData': {'createOption': 'Copy', **({'sourceResourceId': source} if source else {})}}
+    if incremental is not None:
+        props['incremental'] = incremental
+    return dict({'sku': {'name': sku}, 'properties': props}, **extra)
+
+
+def storage(sku: str, **extra: Any) -> Dict[str, Any]:
+    return dict({'kind': 'StorageV2', 'sku': {'name': sku}, 'properties': {'accessTier': 'Hot'}}, **extra)
+
+
+HOURS_30D = 720
+
+
+def appgw_v2(tier: str = 'WAF_v2', minimum: Optional[int] = 3, cu: Optional[List[Optional[float]]] = None,
+             state: str = 'Running') -> Dict[str, Any]:
+    props: Dict[str, Any] = {'provisioningState': 'Succeeded', 'operationalState': state,
+                             'sku': {'name': tier, 'tier': tier}}
+    if minimum is not None:
+        props['autoscaleConfiguration'] = {'minCapacity': minimum, 'maxCapacity': 10}
+    resource: Dict[str, Any] = {'properties': props}
+    if cu is not None:
+        resource['_metrics'] = {'CapacityUnits': cu}
+    return resource
+
+
+def flat(peak: float, hours: int = HOURS_30D) -> List[Optional[float]]:
+    """Hourly CapacityUnits averages: low traffic with one hour at `peak`."""
+    return [min(1.0, peak)] * (hours - 1) + [peak]
+
+
+def ultra_vm(enabled: Optional[bool] = True, *disk_skus: str, power: str = 'running') -> Dict[str, Any]:
+    props: Dict[str, Any] = {'hardwareProfile': {'vmSize': 'Standard_E8s_v5'},
+                             'storageProfile': {'osDisk': {'osType': 'Linux'},
+                                                'dataDisks': [{'lun': i, 'managedDisk': {'storageAccountType': s}}
+                                                              for i, s in enumerate(disk_skus)]}}
+    if enabled is not None:
+        props['additionalCapabilities'] = {'ultraSSDEnabled': enabled}
+    return {'properties': props, 'instanceView': view(power)}
+
+
+def sqlbackup(tier: str = 'GeneralPurpose', requested: Optional[str] = 'Geo', **extra: Any) -> Dict[str, Any]:
+    props: Dict[str, Any] = {'status': 'Online', 'currentBackupStorageRedundancy': requested or 'Geo'}
+    if requested is not None:
+        props['requestedBackupStorageRedundancy'] = requested
+    props.update(extra.pop('props', {}))
+    return dict({'name': 'shopdb', 'sku': {'tier': tier, 'name': 'GP_Gen5_2'}, 'properties': props}, **extra)
+
+
+DEV_TAG = {'tags': {'Environment': 'Dev'}}
+PROD_TAG = {'tags': {'Environment': 'Production'}}
 IDLE_CPU = {'Percentage CPU': [1.0, 2.0, 1.5]}
 NAT = {'id': '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/natGateways/n'}
 
@@ -338,6 +401,84 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
    ('running, prod', aks({'count': 1}, env='prod'), False),
    ('stopped dev', aks({'count': 1}, power='Stopped', env='dev'), False),
  ],
+ 'leftsize-snapshot-full-not-incremental': [
+   ('full, Premium_LRS, 30 days', snapshot('Premium_LRS'), True),
+   # Threshold: 7+ days old (op ge 7)
+   ('full, Premium_LRS, 7 days (boundary)', snapshot('Premium_LRS', days=7), True),
+   ('full, Premium_LRS, 6 days', snapshot('Premium_LRS', days=6), False),
+   ('full, Premium_LRS, imported (no source disk)', snapshot('Premium_LRS', source=None), True),
+   ('lone full, Standard_LRS', snapshot('Standard_LRS'), False),
+   ('lone full, Standard_ZRS', snapshot('Standard_ZRS'), False),
+   ('incremental', snapshot('Standard_ZRS', incremental=True), False),
+   ('incremental flag missing', snapshot('Premium_LRS', incremental=None), False),
+ ],
+ 'leftsize-storage-geo-redundant-nonprod': [
+   ('GRS, dev', storage('Standard_GRS', **DEV_TAG), True),
+   ('RA-GRS, dev', storage('Standard_RAGRS', **DEV_TAG), True),
+   ('GZRS, dev', storage('Standard_GZRS', **DEV_TAG), True),
+   ('RA-GZRS, dev', storage('Standard_RAGZRS', **DEV_TAG), True),
+   ('GRS, test resource group', dict(storage('Standard_GRS'), id='/subscriptions/s/resourceGroups/rg-shop-test/providers/Microsoft.Storage/storageAccounts/stshop'), True),
+   ('GRS, production', storage('Standard_GRS', **PROD_TAG), False),
+   ('GRS, no environment evidence', storage('Standard_GRS'), False),
+   ('GRS, prod resource group wins over dev tag', dict(storage('Standard_GRS', **DEV_TAG), id='/subscriptions/s/resourceGroups/rg-shop-prod/providers/Microsoft.Storage/storageAccounts/stshop'), False),
+   ('LRS, dev', storage('Standard_LRS', **DEV_TAG), False),
+   ('ZRS, dev', storage('Standard_ZRS', **DEV_TAG), False),
+   ('Premium_LRS, dev', storage('Premium_LRS', **DEV_TAG), False),
+ ],
+ 'leftsize-app-gateway-min-capacity-high': [
+   ('WAF_v2 min 3, peak 1 CU', appgw_v2('WAF_v2', 3, flat(1.0)), True),
+   ('Standard_v2 min 4, no traffic', appgw_v2('Standard_v2', 4, [0.0] * HOURS_30D), True),
+   # Boundary: peak needs ceil(peak / 10) instances; min 3 is too high only while peak <= 20
+   ('min 3, peak exactly 20 CU (boundary)', appgw_v2('WAF_v2', 3, flat(20.0)), True),
+   ('min 3, peak 20.1 CU', appgw_v2('WAF_v2', 3, flat(20.1)), False),
+   ('min 2, peak exactly 10 CU (boundary)', appgw_v2('Standard_v2', 2, flat(10.0)), True),
+   ('min 2, peak 10.5 CU', appgw_v2('Standard_v2', 2, flat(10.5)), False),
+   # Minimum threshold: op ge 2 (1 instance is the floor run.py suggests)
+   ('min 1, no traffic', appgw_v2('WAF_v2', 1, [0.0] * HOURS_30D), False),
+   ('min 0, no traffic', appgw_v2('WAF_v2', 0, [0.0] * HOURS_30D), False),
+   ('manual scale (no autoscale config)', appgw_v2('WAF_v2', None, [0.0] * HOURS_30D), False),
+   # Data threshold: 14 days of hourly values (336)
+   ('336 hours of data (boundary)', appgw_v2('WAF_v2', 3, flat(1.0, 336)), True),
+   ('335 hours of data', appgw_v2('WAF_v2', 3, flat(1.0, 335)), False),
+   ('336 values among empty hours', appgw_v2('WAF_v2', 3, flat(1.0, 336) + [None] * 384), True),
+   ('335 values among empty hours', appgw_v2('WAF_v2', 3, flat(1.0, 335) + [None] * 385), False),
+   ('no metric data', appgw_v2('WAF_v2', 3, None), False),
+   # Traffic that grew recently: the recent peak counts
+   ('growing: last 5 days at 25 CU, min 3', appgw_v2('WAF_v2', 3, [2.0] * 600 + [25.0] * 120), False),
+   # Traffic that shrank: judged on the older, higher peak (conservative)
+   ('shrinking: first 5 days at 35 CU, min 3', appgw_v2('WAF_v2', 3, [35.0] * 120 + [2.0] * 600), False),
+   ('shrinking: first 5 days at 15 CU, min 3', appgw_v2('WAF_v2', 3, [15.0] * 120 + [2.0] * 600), True),
+   ('v1 tier', appgw_v2('Standard', 3, flat(1.0)), False),
+   ('stopped', appgw_v2('WAF_v2', 3, flat(1.0), state='Stopped'), False),
+ ],
+ 'leftsize-vm-ultra-ssd-enabled-unused': [
+   ('enabled, no data disks', ultra_vm(True), True),
+   ('enabled, Premium data disks', ultra_vm(True, 'Premium_LRS', 'PremiumV2_LRS'), True),
+   ('enabled, dataDisks missing', dict(ultra_vm(True), properties={'additionalCapabilities': {'ultraSSDEnabled': True},
+                                                                   'storageProfile': {'osDisk': {'osType': 'Linux'}}}), True),
+   ('enabled, one Ultra disk among others', ultra_vm(True, 'Premium_LRS', 'UltraSSD_LRS'), False),
+   ('disabled', ultra_vm(False), False),
+   ('no additionalCapabilities', ultra_vm(None), False),
+   ('enabled, deallocated', ultra_vm(True, power='deallocated'), False),
+ ],
+ 'leftsize-sql-backup-geo-redundant-nonprod': [
+   ('GeneralPurpose, Geo, dev', sqlbackup('GeneralPurpose', 'Geo', **DEV_TAG), True),
+   ('GeneralPurpose, GeoZone, dev', sqlbackup('GeneralPurpose', 'GeoZone', **DEV_TAG), True),
+   ('BusinessCritical, Geo, dev', sqlbackup('BusinessCritical', 'Geo', **DEV_TAG), True),
+   ('DTU Standard, Geo, dev', sqlbackup('Standard', 'Geo', **DEV_TAG), True),
+   ('DTU Premium, Geo, dev', sqlbackup('Premium', 'Geo', **DEV_TAG), True),
+   ('Geo, dev server name', dict(sqlbackup(), id='/subscriptions/s/resourceGroups/rg/providers/Microsoft.Sql/servers/sql-shop-dev/databases/shopdb'), True),
+   ('Local, dev', sqlbackup('GeneralPurpose', 'Local', **DEV_TAG), False),
+   ('Zone, dev', sqlbackup('GeneralPurpose', 'Zone', **DEV_TAG), False),
+   ('requested missing (current Geo), dev', sqlbackup('GeneralPurpose', None, **DEV_TAG), False),
+   ('Hyperscale, Geo, dev', sqlbackup('Hyperscale', 'Geo', **DEV_TAG), False),
+   ('Basic, Geo, dev', sqlbackup('Basic', 'Geo', **DEV_TAG), False),
+   ('master, Geo, dev', dict(sqlbackup('System', 'Geo', **DEV_TAG), name='master'), False),
+   ('master on a GeneralPurpose tier, dev', dict(sqlbackup('GeneralPurpose', 'Geo', **DEV_TAG), name='master'), False),
+   ('geo-secondary, dev', sqlbackup('GeneralPurpose', 'Geo', props={'secondaryType': 'Geo'}, **DEV_TAG), False),
+   ('Geo, production', sqlbackup('GeneralPurpose', 'Geo', **PROD_TAG), False),
+   ('Geo, no environment evidence', sqlbackup('GeneralPurpose', 'Geo'), False),
+ ],
 }
 
 
@@ -348,3 +489,50 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
 )
 def test_azure_cost_policy(name: str, label: str, resource: Dict[str, Any], expected: bool) -> None:
     assert matches(name, resource) is expected
+
+
+DISK_A = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-a'
+DISK_B = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/disks/disk-b'
+
+
+def snapshot_names(snapshots: List[Dict[str, Any]]) -> List[str]:
+    return sorted(r['name'] for r in matched_resources('leftsize-snapshot-full-not-incremental', snapshots))
+
+
+def test_two_full_standard_snapshots_of_one_disk_are_both_reported() -> None:
+    # Source IDs compare case-insensitively (ARM IDs aren't case-sensitive)
+    snaps = [snapshot('Standard_LRS', source=DISK_A, name='a1', id='/x/a1'),
+             snapshot('Standard_ZRS', source=DISK_A.upper(), name='a2', id='/x/a2'),
+             snapshot('Standard_LRS', source=DISK_B, name='b1', id='/x/b1')]
+    assert snapshot_names(snaps) == ['a1', 'a2']
+    kept = matched_resources('leftsize-snapshot-full-not-incremental', snaps)
+    assert {r['c7n:leftsize-full-snapshots-of-source'] for r in kept} == {2}
+
+
+def test_full_snapshots_younger_than_7_days_do_not_count_as_siblings() -> None:
+    snaps = [snapshot('Standard_LRS', source=DISK_A, name='old', id='/x/old'),
+             snapshot('Standard_LRS', source=DISK_A, days=3, name='new', id='/x/new')]
+    assert snapshot_names(snaps) == []
+
+
+def test_incremental_snapshots_do_not_count_as_siblings() -> None:
+    snaps = [snapshot('Standard_LRS', source=DISK_A, name='full', id='/x/full'),
+             snapshot('Standard_ZRS', incremental=True, source=DISK_A, name='inc', id='/x/inc')]
+    assert snapshot_names(snaps) == []
+
+
+def test_imported_snapshots_are_not_grouped() -> None:
+    snaps = [snapshot('Standard_LRS', source=None, name='i1', id='/x/i1'),
+             snapshot('Standard_LRS', source=None, name='i2', id='/x/i2')]
+    assert snapshot_names(snaps) == []
+
+
+def test_app_gateway_capacity_annotation() -> None:
+    kept = matched_resources('leftsize-app-gateway-min-capacity-high', [appgw_v2('WAF_v2', 5, flat(14.96))])
+    assert kept[0]['c7n:leftsize-capacity'] == {'peakCapacityUnits': 15.0, 'suggestedMinCapacity': 2,
+                                                'hoursOfData': HOURS_30D}
+
+
+def test_app_gateway_without_traffic_keeps_one_instance() -> None:
+    kept = matched_resources('leftsize-app-gateway-min-capacity-high', [appgw_v2('Standard_v2', 4, [0.0] * HOURS_30D)])
+    assert kept[0]['c7n:leftsize-capacity']['suggestedMinCapacity'] == 1
