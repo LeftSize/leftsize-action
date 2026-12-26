@@ -78,6 +78,54 @@ class TestExtractResourceFields:
         r = {"sku": {"name": "Standard"}, "properties": {"scaleUnits": 2}}
         assert extract_resource_fields(r, "azure.bastion-host") == {"skuName": "Standard", "scaleUnits": 2}
 
+    def test_apim_sku_units_and_regions(self):
+        r = {"sku": {"name": "Premium", "capacity": 2},
+             "properties": {"virtualNetworkType": "None",
+                            "additionalLocations": [{"location": "North Europe"}, {"location": "East US"}]}}
+        assert extract_resource_fields(r, "azure.api-management") == {
+            "skuName": "Premium", "skuCapacity": 2, "additionalLocations": "North Europe, East US",
+            "virtualNetworkType": "None"}
+
+    def test_servicebus_messaging_units(self):
+        r = {"sku": {"name": "Premium", "tier": "Premium", "capacity": 4}, "properties": {"zoneRedundant": True}}
+        assert extract_resource_fields(r, "azure.servicebus-namespace") == {
+            "skuName": "Premium", "messagingUnits": 4, "zoneRedundant": True}
+
+    def test_postgresql_flexible_ha_fields(self):
+        r = {"sku": {"name": "Standard_D2ds_v5", "tier": "GeneralPurpose"},
+             "properties": {"version": "16", "state": "Ready", "storage": {"storageSizeGB": 128},
+                            "highAvailability": {"mode": "ZoneRedundant", "standbyAvailabilityZone": "2"}}}
+        fields = extract_resource_fields(r, "azure.postgresql-flexibleserver")
+        assert fields["highAvailabilityMode"] == "ZoneRedundant"
+        assert fields["standbyAvailabilityZone"] == "2"
+        assert fields["storageSizeGB"] == 128
+
+    def test_cosmos_regions_and_count(self):
+        r = {"properties": {"locations": [{"locationName": "West Europe"}, {"locationName": "North Europe"}],
+                            "writeLocations": [{"locationName": "West Europe"}],
+                            "enableMultipleWriteLocations": False}}
+        assert extract_resource_fields(r, "azure.cosmosdb") == {
+            "regions": "West Europe, North Europe", "writeRegions": "West Europe",
+            "multipleWriteLocations": False, "regionCount": 2}
+
+    def test_cosmos_region_count_needs_locations(self):
+        assert "regionCount" not in extract_resource_fields({"properties": {"locations": []}}, "azure.cosmosdb")
+        assert "regionCount" not in extract_resource_fields({"properties": {}}, "azure.cosmosdb")
+        assert extract_resource_fields({"properties": {"locations": [{"locationName": "x"}]}},
+                                       "azure.cosmosdb")["regionCount"] == 1
+
+    def test_search_units_are_replicas_times_partitions(self):
+        r = {"sku": {"name": "standard"}, "properties": {"replicaCount": 3, "partitionCount": 2, "hostingMode": "default"}}
+        assert extract_resource_fields(r, "azure.search") == {
+            "skuName": "standard", "replicaCount": 3, "partitionCount": 2, "hostingMode": "default", "searchUnits": 6}
+
+    def test_search_units_need_both_counts(self):
+        for props in ({"replicaCount": 2}, {"partitionCount": 2}, {"replicaCount": 0, "partitionCount": 2},
+                      {"replicaCount": "2", "partitionCount": 2}, {"replicaCount": True, "partitionCount": 2}):
+            assert "searchUnits" not in extract_resource_fields({"properties": props}, "azure.search"), props
+        assert extract_resource_fields({"properties": {"replicaCount": 1, "partitionCount": 1}},
+                                       "azure.search")["searchUnits"] == 1
+
     def test_webapp_runtime_from_configuration_annotation(self):
         r = {"c7n:configuration": {"linuxFxVersion": "DOTNET|8.0"}}
         assert extract_resource_fields(r, "azure.webapp") == {"runtime": "DOTNET|8.0"}

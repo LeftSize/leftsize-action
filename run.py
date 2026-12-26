@@ -2014,6 +2014,11 @@ POLICY_POST_FILTERS = {
     'leftsize-rds-multiaz-nonprod': _non_production_only,
     'leftsize-aks-dev-clusters-always-running': _non_production_only,
     'leftsize-sql-business-critical-nonprod': _non_production_only,
+    'leftsize-apim-premium-tier-nonprod': _non_production_only,
+    'leftsize-servicebus-premium-nonprod': _non_production_only,
+    'leftsize-postgresql-flexible-ha-nonprod': _non_production_only,
+    'leftsize-cosmos-multi-region-nonprod': _non_production_only,
+    'leftsize-search-replicas-partitions-nonprod': _non_production_only,
     # Non-production first: it needs no API calls and leaves fewer VMs for the schedule lookup
     'leftsize-vm-scheduled-shutdown-missing':
         lambda resources, config: _vms_without_shutdown_schedule(_non_production_only(resources, config), config),
@@ -2439,7 +2444,9 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'azure.postgresql-flexibleserver': {
         'skuName': ['sku.name'], 'skuTier': ['sku.tier'], 'engineVersion': ['properties.version'],
         'state': ['properties.state'], 'replicationRole': ['properties.replicationRole'],
-        'highAvailabilityMode': ['properties.highAvailability.mode']},
+        'highAvailabilityMode': ['properties.highAvailability.mode'],
+        'standbyAvailabilityZone': ['properties.highAvailability.standbyAvailabilityZone'],
+        'storageSizeGB': ['properties.storage.storageSizeGB']},
     'azure.mysql-flexibleserver': {
         'skuName': ['sku.name'], 'skuTier': ['sku.tier'], 'engineVersion': ['properties.version'],
         'state': ['properties.state'], 'replicationRole': ['properties.replicationRole'],
@@ -2457,6 +2464,17 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'azure.app-insights': {'queryApiKeys': ['c7n:query-api-keys[].name'],
                            'applicationType': ['properties.Application_Type']},
     'azure.bastion-host': {'skuName': ['sku.name'], 'scaleUnits': ['properties.scaleUnits']},
+    'azure.api-management': {'skuName': ['sku.name'], 'skuCapacity': ['sku.capacity'],
+                             'additionalLocations': ['properties.additionalLocations[].location'],
+                             'virtualNetworkType': ['properties.virtualNetworkType']},
+    'azure.servicebus-namespace': {'skuName': ['sku.name'], 'messagingUnits': ['sku.capacity'],
+                                   'zoneRedundant': ['properties.zoneRedundant']},
+    'azure.cosmosdb': {'regions': ['properties.locations[].locationName'],
+                       'writeRegions': ['properties.writeLocations[].locationName'],
+                       'multipleWriteLocations': ['properties.enableMultipleWriteLocations']},
+    'azure.search': {'skuName': ['sku.name'], 'replicaCount': ['properties.replicaCount'],
+                     'partitionCount': ['properties.partitionCount'],
+                     'hostingMode': ['properties.hostingMode']},
     'azure.hdinsight': {'clusterVersion': ['properties.clusterVersion'],
                         'clusterState': ['properties.clusterState'],
                         'clusterKind': ['properties.clusterDefinition.kind']},
@@ -2729,7 +2747,25 @@ def _openai_retirement_date(resource: Dict[str, Any]) -> Optional[str]:
     return min(dates) if dates else None
 
 
+def _cosmos_region_count(resource: Dict[str, Any]) -> Optional[int]:
+    """Number of regions of a Cosmos DB account (properties.locations: read and write regions)."""
+    locations = (resource.get('properties') or {}).get('locations')
+    return len(locations) if isinstance(locations, list) and locations else None
+
+
+def _search_units(resource: Dict[str, Any]) -> Optional[int]:
+    """Billed search units of a dedicated AI Search service: replicas x partitions."""
+    props = resource.get('properties') or {}
+    replicas, partitions = props.get('replicaCount'), props.get('partitionCount')
+    if not isinstance(replicas, int) or not isinstance(partitions, int) or isinstance(replicas, bool) \
+            or isinstance(partitions, bool) or replicas < 1 or partitions < 1:
+        return None
+    return replicas * partitions
+
+
 RESOURCE_FIELD_BUILDERS: Dict[str, Dict[str, Any]] = {
+    'azure.cosmosdb': {'regionCount': _cosmos_region_count},
+    'azure.search': {'searchUnits': _search_units},
     'azure.cognitiveservice': {'retiringDeployments': _openai_retiring_deployments,
                                'retirementDate': _openai_retirement_date,
                                'retiringDeploymentCount': lambda r: len(r.get('c7n:retiring-deployments') or []) or None},
