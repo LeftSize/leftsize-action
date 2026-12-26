@@ -2005,10 +2005,17 @@ def _s3_public_block_gaps(resources: List[Dict[str, Any]], config: Dict[str, Any
     return kept
 
 
-def _snapshot_source_id(snapshot: Dict[str, Any]) -> Optional[str]:
-    """Lower-case ARM ID of the disk (or snapshot) a snapshot was copied from; None when imported."""
-    source = ((snapshot.get('properties') or {}).get('creationData') or {}).get('sourceResourceId')
-    return source.lower() if isinstance(source, str) and source else None
+def _snapshot_source_id(snapshot: Dict[str, Any]) -> Optional[Tuple[str, Optional[str]]]:
+    """Identity of the disk (or snapshot) a snapshot was copied from: (lower-case ARM ID,
+    sourceUniqueId); None when imported. A disk deleted and recreated under the same name keeps
+    its ARM ID but gets a new sourceUniqueId, and its snapshots never share data with the old
+    disk's. sourceUniqueId is None when the API doesn't return it."""
+    creation = (snapshot.get('properties') or {}).get('creationData') or {}
+    source = creation.get('sourceResourceId')
+    if not isinstance(source, str) or not source:
+        return None
+    unique = creation.get('sourceUniqueId')
+    return source.lower(), (unique.lower() if isinstance(unique, str) and unique else None)
 
 
 def _full_snapshots_worth_converting(resources: List[Dict[str, Any]], config: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2017,8 +2024,9 @@ def _full_snapshots_worth_converting(resources: List[Dict[str, Any]], config: Di
     size, so a lone full snapshot on Standard HDD costs about what a first incremental one
     does. Kept: full snapshots on Premium storage (~3x the Standard HDD price), and every full
     snapshot of a source disk that has 2+ of them in this scan (each holds a complete copy).
-    Annotates c7n:leftsize-full-snapshots-of-source with that count."""
-    per_source: Dict[str, int] = {}
+    A source disk is its ARM ID plus sourceUniqueId, so snapshots of a deleted and recreated
+    disk don't count as siblings. Annotates c7n:leftsize-full-snapshots-of-source with that count."""
+    per_source: Dict[Tuple[str, Optional[str]], int] = {}
     for snapshot in resources:
         source = _snapshot_source_id(snapshot)
         if source:

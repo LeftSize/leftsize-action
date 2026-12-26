@@ -124,9 +124,10 @@ def aks(*pools: Dict[str, Any], power: str = 'Running', **tags: str) -> Dict[str
 
 def snapshot(sku: str = 'Standard_LRS', incremental: Optional[bool] = False, days: int = 30,
              source: Optional[str] = '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/disks/d1',
-             **extra: Any) -> Dict[str, Any]:
+             unique: Optional[str] = None, **extra: Any) -> Dict[str, Any]:
     props: Dict[str, Any] = {'timeCreated': ago(days), 'diskSizeGB': 128,
-                             'creationData': {'createOption': 'Copy', **({'sourceResourceId': source} if source else {})}}
+                             'creationData': {'createOption': 'Copy', **({'sourceResourceId': source} if source else {}),
+                                              **({'sourceUniqueId': unique} if unique else {})}}
     if incremental is not None:
         props['incremental'] = incremental
     return dict({'sku': {'name': sku}, 'properties': props}, **extra)
@@ -506,6 +507,22 @@ def test_two_full_standard_snapshots_of_one_disk_are_both_reported() -> None:
     snaps = [snapshot('Standard_LRS', source=DISK_A, name='a1', id='/x/a1'),
              snapshot('Standard_ZRS', source=DISK_A.upper(), name='a2', id='/x/a2'),
              snapshot('Standard_LRS', source=DISK_B, name='b1', id='/x/b1')]
+    assert snapshot_names(snaps) == ['a1', 'a2']
+    kept = matched_resources('leftsize-snapshot-full-not-incremental', snaps)
+    assert {r['c7n:leftsize-full-snapshots-of-source'] for r in kept} == {2}
+
+
+def test_snapshots_of_recreated_disks_are_not_siblings() -> None:
+    # Delete + recreate under the same name keeps sourceResourceId but changes sourceUniqueId
+    snaps = [snapshot('Standard_LRS', source=DISK_A, unique='u1', name='old-life', id='/x/old-life'),
+             snapshot('Standard_LRS', source=DISK_A, unique='u2', name='new-life', id='/x/new-life')]
+    assert snapshot_names(snaps) == []
+
+
+def test_snapshots_of_the_same_disk_incarnation_are_siblings() -> None:
+    snaps = [snapshot('Standard_LRS', source=DISK_A, unique='u1', name='a1', id='/x/a1'),
+             snapshot('Standard_LRS', source=DISK_A, unique='u1', name='a2', id='/x/a2'),
+             snapshot('Standard_LRS', source=DISK_A, unique='u2', name='a3', id='/x/a3')]
     assert snapshot_names(snaps) == ['a1', 'a2']
     kept = matched_resources('leftsize-snapshot-full-not-incremental', snaps)
     assert {r['c7n:leftsize-full-snapshots-of-source'] for r in kept} == {2}
