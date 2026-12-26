@@ -465,8 +465,9 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
    ('GeneralPurpose, Geo, dev', sqlbackup('GeneralPurpose', 'Geo', **DEV_TAG), True),
    ('GeneralPurpose, GeoZone, dev', sqlbackup('GeneralPurpose', 'GeoZone', **DEV_TAG), True),
    ('BusinessCritical, Geo, dev', sqlbackup('BusinessCritical', 'Geo', **DEV_TAG), True),
-   ('DTU Standard, Geo, dev', sqlbackup('Standard', 'Geo', **DEV_TAG), True),
-   ('DTU Premium, Geo, dev', sqlbackup('Premium', 'Geo', **DEV_TAG), True),
+   # DTU: PITR backup storage is part of the price, only LTR is billed
+   ('DTU Standard, Geo, dev', sqlbackup('Standard', 'Geo', **DEV_TAG), False),
+   ('DTU Premium, Geo, dev', sqlbackup('Premium', 'Geo', **DEV_TAG), False),
    ('Geo, dev server name', dict(sqlbackup(), id='/subscriptions/s/resourceGroups/rg/providers/Microsoft.Sql/servers/sql-shop-dev/databases/shopdb'), True),
    ('Local, dev', sqlbackup('GeneralPurpose', 'Local', **DEV_TAG), False),
    ('Zone, dev', sqlbackup('GeneralPurpose', 'Zone', **DEV_TAG), False),

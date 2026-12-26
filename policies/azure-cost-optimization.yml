@@ -960,8 +960,10 @@ policies:
       Standard HDD costs about the same as a first incremental one, so it is only
       reported when it is on Premium storage or when the same disk has two or more full
       snapshots of 7+ days (run.py _full_snapshots_worth_converting). A full snapshot
-      can't be converted in place: take an incremental snapshot of the source disk (or of
-      a disk restored from the full snapshot), then delete the full one.
+      can't be converted in place. A Premium one can be copied to a Standard HDD snapshot
+      (same point in time, about a third of the price) before deleting it; for a series of
+      full snapshots the saving comes from taking the next ones as incremental snapshots
+      of the disk and deleting the full ones when they are no longer needed.
 
       Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-incremental-snapshots
       Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-understand-billing#snapshot-billing
@@ -1100,10 +1102,13 @@ policies:
       $0.0298 (westeurope, Azure Retail Prices API, December 2026). Geo-redundant backups
       are the default. `az sql db update --backup-storage-redundancy Local` (or Zone)
       applies to future backups (may take up to 48 hours) and turns off geo-restore.
-      Hyperscale (fixed at creation) and Basic databases can't be changed and aren't
-      matched; neither are master and geo-secondaries.
+      Only vCore General Purpose and Business Critical databases are matched: DTU
+      databases have PITR backup storage included in their price (only LTR is billed),
+      and Hyperscale (fixed at creation) and Basic can't be changed. master and
+      geo-secondaries are skipped too.
 
       Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-change-settings
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-overview#backup-storage-costs
       Reference: https://azure.microsoft.com/pricing/details/azure-sql-database/single/
     resource: azure.sql-database
     filters:
@@ -1118,7 +1123,7 @@ policies:
       - type: value
         key: 'sku.tier'
         op: in
-        value: ['GeneralPurpose', 'BusinessCritical', 'Standard', 'Premium']
+        value: ['GeneralPurpose', 'BusinessCritical']
       - type: value
         key: 'properties.secondaryType'
         value: absent
