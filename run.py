@@ -1663,12 +1663,17 @@ def _tag_dict(resource: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _environment_from_tags(tags: Dict[str, str]) -> Optional[Tuple[str, str]]:
+    """The environment the environment-like tags (Environment, Env, Stage ...) say. A production
+    value in any of them wins over a non-production value in another, whatever the tag order."""
+    found: Optional[Tuple[str, str]] = None
     for key, value in tags.items():
         if key.lower() in ENVIRONMENT_TAG_KEYS:
             env = environment_from_text(value)
-            if env:
+            if env == 'production':
                 return env, f'{key}={value}'
-    return None
+            if env and not found:
+                found = (env, f'{key}={value}')
+    return found
 
 
 def _azure_id_parts(resource_id: str) -> Tuple[Optional[str], Optional[str]]:
