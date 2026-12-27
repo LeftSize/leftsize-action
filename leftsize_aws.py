@@ -29,6 +29,13 @@ that wrapper, see `custodian_command` in run.py).
   grants (shared accounts lose access when a snapshot is archived).
 - `not-in-launch-template` filter (`aws.ebs-snapshot`): snapshots no launch template refers
   to (default and latest version of every template; ec2:DescribeLaunchTemplateVersions).
+- Batch 5 (LeftSize/leftsize-action#39), in their own section at the end:
+  `sagemaker-endpoint-idle` (`aws.sagemaker-endpoint`, Invocations over every series of the
+  endpoint), `firewall-no-traffic` (`aws.firewall`, ReceivedPackets over every series, age
+  from the firewall endpoints), `dms-instance-no-task-activity` (`aws.dms-instance`, task
+  status and dates) and `efs-cold-tier-missing` (`aws.efs`, no IA or Archive lifecycle policy).
+  Skips are logged as warnings on `custodian.leftsize.aws`, which run.py records as scan
+  problems.
 
 A failed API call in these filters raises (except a deleted lifecycle configuration, which
 counts as none): the rule fails for that Region (a scan problem)
@@ -47,11 +54,14 @@ from c7n.filters import Filter
 from c7n.filters.metrics import MetricsFilter
 from c7n.manager import resources
 from c7n.query import DescribeSource, QueryResourceManager, TypeInfo
+from c7n.resources.dms import ReplicationInstance
 from c7n.resources.ebs import Snapshot
 from c7n.resources.ec2 import CapacityReservation
+from c7n.resources.efs import ElasticFileSystem
+from c7n.resources.firewall import NetworkFirewall
 from c7n.resources.rdscluster import RDSCluster
 from c7n.resources.resource_map import ResourceMap
-from c7n.resources.sagemaker import NotebookInstance
+from c7n.resources.sagemaker import NotebookInstance, SagemakerEndpoint
 from c7n.resources.vpc import NATGateway
 from c7n.utils import local_session, type_schema
 
@@ -606,3 +616,316 @@ class NotInLaunchTemplateFilter(Filter):
             return []
         used = launch_template_snapshot_ids(local_session(self.manager.session_factory).client('ec2'))
         return [r for r in resources if r['SnapshotId'] not in used]
+
+
+# --- PointFive batch 5 (LeftSize/leftsize-action#39): filters that read CloudWatch series
+# or related APIs the stock c7n resources have no filter for.
+
+SAGEMAKER_NAMESPACE = 'AWS/SageMaker'
+NETWORK_FIREWALL_NAMESPACE = 'AWS/NetworkFirewall'
+
+
+def utcnow() -> datetime.datetime:
+    """The current time (a function, so tests can fix it)."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _error_code(error: ClientError) -> str:
+    return (error.response.get('Error') or {}).get('Code', '')
+
+
+def series_total(client: Any, namespace: str, metric: str, dimension: str, value: str, days: int,
+                 now: Optional[datetime.datetime] = None) -> float:
+    """The Sum of `metric` over the last `days` days, added up over every CloudWatch series
+    that has the dimension `dimension`=`value`, whatever its other dimensions (variants,
+    Availability Zones, engines).
+
+    Used for metrics that are only published when nonzero (SageMaker Invocations, Network
+    Firewall ReceivedPackets): ListMetrics only lists series with data in the last two weeks,
+    so a resource without any series had no traffic in that time (hence `days` <= 14). The
+    total is a Sum of every datapoint of the window, not the latest sample: traffic at any
+    moment of the window keeps the resource. Callers make sure the resource is older than
+    the window, so "no series" can't mean "too new to have data". A failed call raises: an
+    unread metric must not read as "no traffic".
+    https://docs.aws.amazon.com/AmazonCloudWatch/latest/APIReference/API_ListMetrics.html
+    """
+    series = []
+    for page in client.get_paginator('list_metrics').paginate(
+            Namespace=namespace, MetricName=metric, Dimensions=[{'Name': dimension, 'Value': value}]):
+        for m in page.get('Metrics', []):
+            series.append(m.get('Dimensions') or [])
+    end = now or datetime.datetime.now(datetime.timezone.utc)
+    start = end - datetime.timedelta(days=days)
+    total = 0.0
+    for dimensions in series:
+        response = client.get_metric_statistics(
+            Namespace=namespace, MetricName=metric, Dimensions=dimensions,
+            StartTime=start, EndTime=end, Period=days * 86400, Statistics=['Sum'])
+        total += sum(point.get('Sum', 0) for point in response.get('Datapoints', []))
+    return total
+
+
+def _age_days(value: Any, now: datetime.datetime) -> Optional[float]:
+    if not isinstance(value, datetime.datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return (now - value).total_seconds() / 86400
+
+
+@SagemakerEndpoint.filter_registry.register('sagemaker-endpoint-idle')
+class SageMakerEndpointIdleFilter(Filter):
+    """Real-time endpoints on instances with no `Invocations` in the last `days` days, summed
+    over every series of the endpoint (one per production or shadow variant, and per
+    instance type for instance pools).
+
+    Not matched: endpoints younger than `days` (CreationTime; no data then means nothing),
+    asynchronous endpoints (they don't publish Invocations), endpoints without a variant on
+    instances (serverless variants bill per request), and endpoints that host inference
+    components (their invocations are published per InferenceComponentName). The
+    annotation `c7n:sagemaker-idle` holds {days, invocations, instanceCount, instanceTypes}.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: sagemaker-endpoint-idle
+            days: 14
+    """
+
+    schema = type_schema('sagemaker-endpoint-idle', days={'type': 'integer', 'minimum': 1, 'maximum': 14})
+    permissions = ('cloudwatch:ListMetrics', 'cloudwatch:GetMetricStatistics',
+                   'sagemaker:ListInferenceComponents', 'sagemaker:DescribeEndpointConfig')
+    annotation_key = 'c7n:sagemaker-idle'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        session = local_session(self.manager.session_factory)
+        cloudwatch = session.client('cloudwatch')
+        sagemaker = session.client('sagemaker')
+        days = self.data.get('days', 14)
+        now = utcnow()
+        matched = []
+        for resource in resources:
+            age = _age_days(resource.get('CreationTime'), now)
+            if age is None or age < days:
+                continue
+            if resource.get('AsyncInferenceConfig'):
+                continue
+            variants = (resource.get('ProductionVariants') or []) + (resource.get('ShadowProductionVariants') or [])
+            on_instances = [v for v in variants if not v.get('CurrentServerlessConfig') and (v.get('CurrentInstanceCount') or 0) > 0]
+            if not on_instances:
+                continue
+            name = resource['EndpointName']
+            components = sagemaker.list_inference_components(EndpointNameEquals=name, MaxResults=1)
+            if components.get('InferenceComponents'):
+                continue
+            total = series_total(cloudwatch, SAGEMAKER_NAMESPACE, 'Invocations', 'EndpointName', name, days, now)
+            if total != 0:
+                continue
+            resource[self.annotation_key] = {
+                'days': days,
+                'invocations': total,
+                'instanceCount': sum(v['CurrentInstanceCount'] for v in on_instances),
+                'instanceTypes': self._instance_types(sagemaker, resource, on_instances),
+            }
+            matched.append(resource)
+        return matched
+
+    @staticmethod
+    def _instance_types(sagemaker: Any, resource: Dict[str, Any], variants: List[Dict[str, Any]]) -> List[str]:
+        """'<count> x <type>' per variant on instances, from the endpoint configuration
+        (DescribeEndpoint has no instance type). A deleted configuration gives []."""
+        try:
+            config = sagemaker.describe_endpoint_config(EndpointConfigName=resource['EndpointConfigName'])
+        except ClientError as error:
+            # SageMaker answers ValidationException for a configuration that doesn't exist
+            if _error_code(error) == 'ValidationException':
+                return []
+            raise
+        types = {v.get('VariantName'): v.get('InstanceType')
+                 for v in (config.get('ProductionVariants') or []) + (config.get('ShadowProductionVariants') or [])}
+        return [f"{v['CurrentInstanceCount']} x {types[v.get('VariantName')]}"
+                for v in variants if types.get(v.get('VariantName'))]
+
+
+@NetworkFirewall.filter_registry.register('firewall-no-traffic')
+class NetworkFirewallNoTrafficFilter(Filter):
+    """Firewalls whose `metric` sums to 0 over the last `days` days over all their CloudWatch
+    series (per Availability Zone and engine), with every firewall endpoint older than `days`.
+
+    Network Firewall has no creation time, so the age comes from the firewall endpoints
+    (FirewallStatus.SyncStates[].Attachment.EndpointId, VPC endpoints with a
+    CreationTimestamp): the newest endpoint must be older than the window. A firewall without
+    endpoints, or whose endpoints can't be found, is not matched. The annotation
+    `c7n:firewall-traffic` holds {metric, days, sum, endpointCount}.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: firewall-no-traffic
+            metric: ReceivedPackets
+            days: 14
+    """
+
+    schema = type_schema('firewall-no-traffic',
+                         metric={'type': 'string'},
+                         days={'type': 'integer', 'minimum': 1, 'maximum': 14})
+    permissions = ('cloudwatch:ListMetrics', 'cloudwatch:GetMetricStatistics', 'ec2:DescribeVpcEndpoints')
+    annotation_key = 'c7n:firewall-traffic'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        session = local_session(self.manager.session_factory)
+        cloudwatch = session.client('cloudwatch')
+        ec2 = session.client('ec2')
+        metric = self.data.get('metric', 'ReceivedPackets')
+        days = self.data.get('days', 14)
+        now = utcnow()
+        matched = []
+        for resource in resources:
+            sync_states = (resource.get('FirewallStatus') or {}).get('SyncStates') or {}
+            endpoints = sorted({s['Attachment']['EndpointId'] for s in sync_states.values()
+                                if (s.get('Attachment') or {}).get('EndpointId')})
+            if not endpoints:
+                continue
+            try:
+                found = ec2.describe_vpc_endpoints(VpcEndpointIds=endpoints).get('VpcEndpoints', [])
+            except ClientError as error:
+                if _error_code(error) == 'InvalidVpcEndpointId.NotFound':
+                    log.warning('firewall %s: endpoint not found (%s), skipped', resource.get('FirewallName'), error)
+                    continue
+                raise
+            ages = [_age_days(e.get('CreationTimestamp'), now) for e in found]
+            if len(found) != len(endpoints) or any(a is None or a < days for a in ages):
+                continue
+            total = series_total(cloudwatch, NETWORK_FIREWALL_NAMESPACE, metric, 'FirewallName',
+                                 resource['FirewallName'], days, now)
+            resource[self.annotation_key] = {'metric': metric, 'days': days, 'sum': total,
+                                             'endpointCount': len(endpoints)}
+            if total == 0:
+                matched.append(resource)
+        return matched
+
+
+# Task statuses in which a task doesn't use its replication instance; every other status
+# (running, starting, stopping, creating, modifying, moving, testing, deleting, failed-move)
+# counts as in use. https://docs.aws.amazon.com/dms/latest/APIReference/API_ReplicationTask.html
+DMS_IDLE_TASK_STATUSES = ('stopped', 'failed', 'ready')
+
+
+def dms_tasks(client: Any) -> List[Dict[str, Any]]:
+    """Every replication task in the Region. DMS answers ResourceNotFoundFault when there
+    are none."""
+    tasks: List[Dict[str, Any]] = []
+    try:
+        for page in client.get_paginator('describe_replication_tasks').paginate(WithoutSettings=True):
+            tasks.extend(page.get('ReplicationTasks', []))
+    except ClientError as error:
+        if _error_code(error) != 'ResourceNotFoundFault':
+            raise
+    return tasks
+
+
+def dms_last_activity(task: Dict[str, Any]) -> Optional[datetime.datetime]:
+    """The latest start, stop, load or creation time a task reports."""
+    stats = task.get('ReplicationTaskStats') or {}
+    dates = [stats.get(k) for k in ('StopDate', 'StartDate', 'FreshStartDate', 'FullLoadStartDate', 'FullLoadFinishDate')]
+    dates += [task.get('ReplicationTaskStartDate'), task.get('ReplicationTaskCreationDate')]
+    dates = [d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+             for d in dates if isinstance(d, datetime.datetime)]
+    return max(dates) if dates else None
+
+
+@ReplicationInstance.filter_registry.register('dms-instance-no-task-activity')
+class DmsInstanceNoTaskActivityFilter(Filter):
+    """Replication instances that no task used in the last `days` days.
+
+    Matched when every task on the instance (ReplicationInstanceArn) or being moved to it
+    (TargetReplicationInstanceArn) is stopped, failed or ready, and its latest start, stop,
+    load or creation time is more than `days` days ago; an instance without tasks matches.
+    DMS instance metrics (CPU, memory) say nothing about migrations, so tasks are the signal.
+    An instance in the free tier (FreeUntil in the future) is not matched. The annotation
+    `c7n:dms-tasks` holds {days, taskCount, lastActivity}.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: dms-instance-no-task-activity
+            days: 14
+    """
+
+    schema = type_schema('dms-instance-no-task-activity', days={'type': 'integer', 'minimum': 1})
+    permissions = ('dms:DescribeReplicationTasks',)
+    annotation_key = 'c7n:dms-tasks'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        client = local_session(self.manager.session_factory).client('dms')
+        days = self.data.get('days', 14)
+        now = utcnow()
+        cutoff = now - datetime.timedelta(days=days)
+        tasks = dms_tasks(client)
+        matched = []
+        for resource in resources:
+            free_until = resource.get('FreeUntil')
+            if isinstance(free_until, datetime.datetime):
+                if free_until.tzinfo is None:
+                    free_until = free_until.replace(tzinfo=datetime.timezone.utc)
+                if free_until > now:
+                    continue
+            arn = resource['ReplicationInstanceArn']
+            own = [t for t in tasks if arn in (t.get('ReplicationInstanceArn'), t.get('TargetReplicationInstanceArn'))]
+            if any(t.get('Status') not in DMS_IDLE_TASK_STATUSES for t in own):
+                continue
+            activity = [a for a in (dms_last_activity(t) for t in own) if a]
+            last = max(activity) if activity else None
+            # Activity exactly `days` ago still counts as inside the window
+            if last is not None and last >= cutoff:
+                continue
+            resource[self.annotation_key] = {'days': days, 'taskCount': len(own),
+                                             'lastActivity': last.isoformat() if last else None}
+            matched.append(resource)
+        return matched
+
+
+@ElasticFileSystem.filter_registry.register('efs-cold-tier-missing')
+class EfsColdTierMissingFilter(Filter):
+    """File systems whose lifecycle configuration moves nothing out of Standard: no
+    TransitionToIA and no TransitionToArchive policy (a configuration with only
+    TransitionToPrimaryStorageClass counts as none).
+
+    The stock `lifecycle-policy` filter with `state: absent` only matches an empty
+    configuration, so it misses that case. The policies are stored as
+    `c7n:LifecyclePolicies` (the key the stock filter uses). A file system deleted during
+    the scan is skipped; any other failed call raises.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: efs-cold-tier-missing
+    """
+
+    schema = type_schema('efs-cold-tier-missing')
+    permissions = ('elasticfilesystem:DescribeLifecycleConfiguration',)
+    annotation_key = 'c7n:LifecyclePolicies'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        client = local_session(self.manager.session_factory).client('efs')
+        matched = []
+        for resource in resources:
+            try:
+                policies = client.describe_lifecycle_configuration(
+                    FileSystemId=resource['FileSystemId']).get('LifecyclePolicies') or []
+            except ClientError as error:
+                if _error_code(error) == 'FileSystemNotFound':
+                    continue
+                raise
+            resource[self.annotation_key] = policies
+            if not any(p.get('TransitionToIA') or p.get('TransitionToArchive') for p in policies):
+                matched.append(resource)
+        return matched

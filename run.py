@@ -1304,12 +1304,13 @@ def execute_single_policy_file(policies_file: str, config: Dict[str, Any]) -> Op
             else:
                 logger.info("Custodian execution completed")
             # The Cloudflare provider's own notes (e.g. an empty list that may mean a missing
-            # token permission) and LeftSize's Azure filter warnings (e.g. one Application
-            # Insights component whose API keys couldn't be read) are always shown; they
+            # token permission) and LeftSize's Azure and AWS filter warnings (e.g. one Application
+            # Insights component whose API keys couldn't be read, a firewall endpoint not found)
+            # are always shown; they
             # explain a scan without findings or an incomplete one.
             for source, level, line in sorted(set(re.findall(
-                    r'custodian\.(cloudflare|leftsize\.azure):(INFO|WARNING) (.+)', result.stderr or ''))):
-                label = 'Cloudflare' if source == 'cloudflare' else 'Azure'
+                    r'custodian\.(cloudflare|leftsize\.azure|leftsize\.aws):(INFO|WARNING) (.+)', result.stderr or ''))):
+                label = {'cloudflare': 'Cloudflare', 'leftsize.azure': 'Azure'}.get(source, 'AWS')
                 logger.info(label, note=line.strip())
                 if level == 'WARNING':
                     # e.g. one account or component skipped: the scan is incomplete
@@ -1349,7 +1350,7 @@ DEGRADED_WARNING = re.compile(
     r'Forbidden|Throttl|TooManyRequests|Child enumeration failed|timed? ?out', re.I)
 # LeftSize's own filters and provider warn whenever they skip something (e.g. one Application
 # Insights component whose API keys couldn't be listed)
-OWN_WARNING = re.compile(r'custodian\.(?:leftsize\.azure|cloudflare):WARNING ')
+OWN_WARNING = re.compile(r'custodian\.(?:leftsize\.azure|leftsize\.aws|cloudflare):WARNING ')
 
 
 def degraded_warning(stderr: Optional[str]) -> bool:
@@ -1571,6 +1572,9 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
                 if isinstance(tag, dict) and tag.get('Key') == 'Name' and tag.get('Value'):
                     name = tag['Value']
                     break
+    # A Network Firewall carries a VpcId: its own name comes first
+    if not name and resource.get('FirewallArn'):
+        name = resource.get('FirewallName') or ''
     # Fall back to the AWS resource identifier fields when no tag Name present
     if not name:
         name = (
@@ -1602,6 +1606,8 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
             or resource.get('HostId')
             or resource.get('NotebookInstanceName')
             or resource.get('computeEnvironmentName')
+            or resource.get('EndpointName')
+            or resource.get('ReplicationInstanceIdentifier')
             or ''
         )
     return name
@@ -2231,6 +2237,10 @@ def extract_resource_id(resource: Dict[str, Any], config: Dict[str, Any]) -> str
             region = resource.get('Region', default_aws_region(config))
             return f"arn:aws:ec2:{region}::snapshot/{snapshot_id}"
 
+        # Network Firewall: carries a VpcId too, and FirewallArn has the account and Region
+        if resource.get('FirewallArn'):
+            return resource['FirewallArn']
+
         # Load balancers, NAT gateways and security groups also carry a 'VpcId',
         # so handle them before the VPC branch
         if resource.get('LoadBalancerArn'):
@@ -2317,6 +2327,15 @@ def extract_resource_id(resource: Dict[str, Any], config: Dict[str, Any]) -> str
             region = resource.get('Region', default_aws_region(config))
             return f"arn:aws:ec2:{region}::natgateway/{nat_id}"
         
+        # SageMaker endpoints: built from the name, not EndpointArn (SageMaker lowercases
+        # names in ARNs), so templates get the name as the API takes it; the account comes
+        # from the ARN
+        if resource.get('EndpointName') and resource.get('EndpointArn') and 'EndpointStatus' in resource:
+            region = resource.get('Region', default_aws_region(config))
+            arn_parts = resource['EndpointArn'].split(':')
+            account = arn_parts[4] if len(arn_parts) > 4 else ''
+            return f"arn:aws:sagemaker:{region}:{account}:endpoint/{resource['EndpointName']}"
+
         # Generic fallback for AWS - try common ARN/ID patterns across many c7n
         # resource types before giving up. Ordered from most-specific to least.
         # Values are checked for non-empty, so missing keys naturally skip.
@@ -2538,7 +2557,23 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'aws.kafka': {'clusterName': ['ClusterName'],
                   'kafkaVersion': ['Provisioned.CurrentBrokerSoftwareInfo.KafkaVersion']},
     'aws.dms-instance': {'engineVersion': ['EngineVersion'], 'instanceClass': ['ReplicationInstanceClass'],
-                         'replicationInstanceIdentifier': ['ReplicationInstanceIdentifier']},
+                         'replicationInstanceIdentifier': ['ReplicationInstanceIdentifier'],
+                         'multiAZ': ['MultiAZ'], 'allocatedStorage': ['AllocatedStorage'],
+                         'taskCount': ['c7n:dms-tasks.taskCount'],
+                         'lastTaskActivity': ['c7n:dms-tasks.lastActivity']},
+    'aws.sagemaker-endpoint': {'endpointConfigName': ['EndpointConfigName'],
+                               'variantNames': ['ProductionVariants[].VariantName'],
+                               'instanceTypes': ['c7n:sagemaker-idle.instanceTypes[]'],
+                               'instanceCount': ['c7n:sagemaker-idle.instanceCount']},
+    'aws.firewall': {'firewallPolicyArn': ['FirewallPolicyArn'], 'vpcId': ['VpcId'],
+                     'subnetIds': ['SubnetMappings[].SubnetId'],
+                     'endpointCount': ['c7n:firewall-traffic.endpointCount'],
+                     'deleteProtection': ['DeleteProtection']},
+    # The EFS resource ID carries no account (existing findings keep their ID): OwnerId has it
+    'aws.efs': {'ownerId': ['OwnerId'], 'throughputMode': ['ThroughputMode'], 'performanceMode': ['PerformanceMode'],
+                'standardBytes': ['SizeInBytes.ValueInStandard'], 'sizeBytes': ['SizeInBytes.Value'],
+                'availabilityZone': ['AvailabilityZoneName'],
+                'primaryStorageTransition': ['c7n:LifecyclePolicies[].TransitionToPrimaryStorageClass']},
     'aws.airflow': {'airflowVersion': ['AirflowVersion'], 'environmentClass': ['EnvironmentClass']},
     'aws.cloud-directory': {'directoryName': ['Name']},
     'aws.directory': {'directoryName': ['Name'], 'directorySize': ['Size']},
@@ -2987,6 +3022,8 @@ RESOURCE_FIELD_BUILDERS: Dict[str, Dict[str, Any]] = {
     'azure.loadbalancer': {'backendPoolCount': _lb_backend_pool_count, 'publicIpCount': _lb_public_ip_count},
     'aws.asg': {'instanceTypes': _asg_instance_types},
     'aws.ec2': {'avgCpuPercent': _avg_cpu_percent},
+    # EFS bills binary GB: GiB with one decimal for the issue
+    'aws.efs': {'standardGiB': lambda r: round(((r.get('SizeInBytes') or {}).get('ValueInStandard') or 0) / 2**30, 1) or None},
     'aws.dynamodb-table': {
         'billingMode': _ddb_billing_mode,
         'tableClass': lambda r: (r.get('TableClassSummary') or {}).get('TableClass') or 'STANDARD',
