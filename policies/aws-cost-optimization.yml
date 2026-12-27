@@ -1704,7 +1704,8 @@ policies:
       monthly fee for storage and infrastructure plus hours used, so an unused AutoStop
       WorkSpace still costs its monthly fee. WorkSpaces that never had a connection are not
       reported: the API has no creation date, so a new WorkSpace can't be told apart from
-      an abandoned one.
+      an abandoned one. A WorkSpace with a session open now (ConnectionState CONNECTED,
+      for example a kiosk that never disconnects) is not reported either.
 
       Reference: https://docs.aws.amazon.com/workspaces/latest/api/API_WorkspaceConnectionStatus.html
       Reference: https://docs.aws.amazon.com/workspaces/latest/adminguide/running-mode.html
@@ -1719,6 +1720,12 @@ policies:
         value_type: age
         op: greater-than
         value: 30
+      # A session open for weeks keeps an old LastKnownUserConnectionTimestamp; stopped
+      # WorkSpaces report UNKNOWN and stay in
+      - type: connection-status
+        key: ConnectionState
+        op: ne
+        value: CONNECTED
     metadata:
       category: cost-optimization
       severity: medium

@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `leftsize-unused-ec2-dedicated-host`: Dedicated Hosts owned by the account, `available` with no instances, allocated more than 7 days ago (past the 24-hour Mac minimum). Outposts hosts are skipped. Findings carry `instanceType`/`instanceFamily`, `hostReservationId` and `hostResourceGroupMember`.
   - `leftsize-inactive-redshift-cluster`: available provisioned clusters older than 14 days with a `DatabaseConnections` maximum of 0 over 14 days. Findings carry `nodeType` and `numberOfNodes`.
   - `leftsize-idle-emr-cluster`: WAITING/RUNNING EMR clusters older than 7 days whose `IsIdle` minimum over 7 days is 1. Clusters with HBase, Presto, PrestoSQL or Trino (not visible to `IsIdle`) are skipped. Findings carry `state`, `applications` and `terminationProtected`.
-  - `leftsize-inactive-workspace`: available or stopped WorkSpaces whose last user connection is more than 30 days old. Never-connected WorkSpaces are not reported (the API has no creation date). Findings carry `runningMode`, `computeType` and `lastUserConnection`.
+  - `leftsize-inactive-workspace`: available or stopped WorkSpaces whose last user connection is more than 30 days old. Never-connected WorkSpaces (the API has no creation date) and WorkSpaces with a session open now (`ConnectionState` CONNECTED) are not reported. Findings carry `runningMode`, `computeType` and `lastUserConnection`.
 - Resource IDs: Dedicated Hosts (`arn:aws:ec2:<region>::dedicated-host/<id>`) and Redshift clusters (`arn:aws:redshift:<region>::cluster:<name>`) get an ARN; Capacity Reservations use `CapacityReservationArn`.
 
 ### Changed

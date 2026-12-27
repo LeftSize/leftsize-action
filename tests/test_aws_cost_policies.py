@@ -679,8 +679,9 @@ def test_idle_emr_every_datapoint_counts(points: List[float], expected: bool,
     assert run('leftsize-idle-emr-cluster', emr_cluster()) is expected
 
 
-def workspace(last: Optional[timedelta], state: str = 'AVAILABLE', mode: str = 'ALWAYS_ON') -> Dict[str, Any]:
-    status: Dict[str, Any] = {'WorkspaceId': 'ws-abc123', 'ConnectionState': 'DISCONNECTED'}
+def workspace(last: Optional[timedelta], state: str = 'AVAILABLE', mode: str = 'ALWAYS_ON',
+              connection: str = 'DISCONNECTED') -> Dict[str, Any]:
+    status: Dict[str, Any] = {'WorkspaceId': 'ws-abc123', 'ConnectionState': connection}
     if last is not None:
         status['LastKnownUserConnectionTimestamp'] = NOW - last
     return {'WorkspaceId': 'ws-abc123', 'UserName': 'jdoe', 'State': state, 'DirectoryId': 'd-1', 'BundleId': 'wsb-1',
@@ -696,6 +697,9 @@ def workspace(last: Optional[timedelta], state: str = 'AVAILABLE', mode: str = '
     ('suspended', workspace(timedelta(days=90), 'SUSPENDED'), False),
     ('terminating', workspace(timedelta(days=90), 'TERMINATING'), False),
     ('error', workspace(timedelta(days=90), 'ERROR'), False),
+    ('connected now, last connection 45 days ago (session never closed)',
+     workspace(timedelta(days=45), connection='CONNECTED'), False),
+    ('stopped, connection state unknown', workspace(timedelta(days=45), 'STOPPED', 'AUTO_STOP', 'UNKNOWN'), True),
 ])
 def test_inactive_workspace(label: str, ws: Dict[str, Any], expected: bool) -> None:
     assert run('leftsize-inactive-workspace', ws) is expected, label
