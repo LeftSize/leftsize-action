@@ -7,9 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Removed
-- **Cloudflare:** `leftsize-cloudflare-workers-ai-deprecated-model` is retired, together with its `cloudflare.ai-model` resource. Cloudflare removed the 24 models on November 20, 2026 (requests fail with HTTP 410) and announced no further removal round, so the rule has nothing left to warn about. The token no longer needs Account Analytics Read for it (the R2 and Worker rules still do).
-
 ### Added
 - **Azure:** five rules for production-grade tiers on non-production resources (LeftSize/leftsize-action#35). Like `leftsize-sql-business-critical-nonprod`, they only report resources with positive non-production evidence (environment tag on the resource, its resource group or subscription, or an environment word or suffix in the name); any production signal wins.
   - `leftsize-apim-premium-tier-nonprod`: API Management on Standard, Premium, Standard v2 or Premium v2. Findings carry `skuName`, `skuCapacity`, `additionalLocations` and `virtualNetworkType`.
@@ -26,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **AWS:** `leftsize-inactive-nat-gateway` no longer flags busy regional NAT gateways. Regional NAT gateways publish their CloudWatch metrics per Availability Zone (dimensions `NatGatewayId` + `AvailabilityZone`), so the rule's `NatGatewayId`-only query found no data and treated it as zero traffic. For regional gateways the rule now adds up `BytesOutToDestination` over all their Availability Zone series (new filter `nat-gateway-no-traffic`; needs `cloudwatch:ListMetrics`, part of ReadOnlyAccess). Zonal gateways are checked as before. The rule also checks the gateway's age before reading metrics.
+- **Environment classification:** a production value in any environment-like tag now wins over a non-production value in another tag, regardless of tag order. This affects every rule that classifies non-production resources (for example `leftsize-vm-scheduled-shutdown-missing`, `leftsize-sql-business-critical-nonprod`, `leftsize-aks-dev-clusters-always-running`, `leftsize-rds-multiaz-nonprod`): a resource tagged `Environment=Dev, Stage=Production` is no longer reported.
+
+### Removed
+- **Cloudflare:** `leftsize-cloudflare-workers-ai-deprecated-model` is retired, together with its `cloudflare.ai-model` resource. Cloudflare removed the 24 models on November 20, 2026 (requests fail with HTTP 410) and announced no further removal round, so the rule has nothing left to warn about. The token no longer needs Account Analytics Read for it (the R2 and Worker rules still do).
 
 ## [1.0.39] - 2026-12-14
 

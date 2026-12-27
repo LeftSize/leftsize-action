@@ -1011,7 +1011,7 @@ policies:
       The standby replica uses the same compute and storage configuration as the
       primary, so high availability roughly doubles the server's compute and storage cost.
       Turning it off removes the standby and is an online operation
-      (`az postgres flexible-server update --zonal-resiliency Disabled`, Azure CLI 2.87.0+).
+      (`az postgres flexible-server update --zonal-resiliency Disabled`, Azure CLI 2.82.0 or later).
       Stopped servers are skipped: a stopped server's compute isn't billed.
 
       Reference: https://learn.microsoft.com/en-us/azure/postgresql/high-availability/concepts-high-availability
