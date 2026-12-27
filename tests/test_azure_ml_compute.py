@@ -52,7 +52,7 @@ def cluster(min_nodes: Any = 1, state: str = 'Succeeded', priority: str = 'Dedic
         'id': f'{WS}/ws1/computes/{name}', 'name': name, 'location': 'westeurope',
         'type': 'Microsoft.MachineLearningServices/workspaces/computes',
         'properties': {'computeType': 'AmlCompute', 'provisioningState': state,
-                       'properties': {'vmSize': 'STANDARD_DS3_V2', 'vmPriority': priority,
+                       'properties': {'vmSize': 'STANDARD_DS3_V2', 'vmPriority': priority, 'osType': 'Linux',
                                       'scaleSettings': scale_settings, 'currentNodeCount': 1}},
     }
 
@@ -247,6 +247,7 @@ def test_cluster_metadata_for_templates_and_savings() -> None:
     assert meta['location'] == 'westeurope'
     assert meta['vmSize'] == 'STANDARD_DS3_V2'
     assert meta['vmPriority'] == 'Dedicated'
+    assert meta['osType'] == 'Linux'
     assert meta['minNodeCount'] == 0  # 0 is kept, not dropped as empty
     assert meta['maxNodeCount'] == 4
     assert meta['idleTimeBeforeScaleDown'] == 'PT120S'

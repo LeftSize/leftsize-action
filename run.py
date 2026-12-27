@@ -2656,6 +2656,7 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'azure.machine-learning-compute': {
         'workspaceName': ['c7n:workspace-name'], 'computeType': ['properties.computeType'],
         'vmSize': ['properties.properties.vmSize'], 'vmPriority': ['properties.properties.vmPriority'],
+        'osType': ['properties.properties.osType'],
         'state': ['properties.properties.state'],
         'minNodeCount': ['properties.properties.scaleSettings.minNodeCount'],
         'maxNodeCount': ['properties.properties.scaleSettings.maxNodeCount'],
