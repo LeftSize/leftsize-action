@@ -1726,6 +1726,10 @@ policies:
         key: ConnectionState
         op: ne
         value: CONNECTED
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
 
   # --- Configuration that keeps capacity running (PointFive batch 4, LeftSize/leftsize-action#38) ---
 

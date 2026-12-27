@@ -985,6 +985,10 @@ def test_inactive_workspace_reads_connection_status(monkeypatch: pytest.MonkeyPa
     assert sorted(client.calls[0]) == ['ws-missing', 'ws-never', 'ws-new', 'ws-old']
 
 
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+])
 def test_sagemaker_notebook_age_boundary(age: timedelta, expected: bool, fake_aws: FakeAws) -> None:
     assert run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(CreationTime=NOW - age)) is expected
 
