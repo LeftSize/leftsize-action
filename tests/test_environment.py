@@ -111,6 +111,7 @@ def test_resource_group_tags(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(run, 'LOOKUP_RESOURCE_GROUP_TAGS', True)
     monkeypatch.setattr(run, '_RESOURCE_GROUP_TAGS', {SUB.lower(): {'platform-core': {'Environment': 'Test'}}})
+    monkeypatch.setattr(run, '_SUBSCRIPTIONS', {SUB.lower(): {}})  # no subscription lookup (needs Azure)
     env, source = run.classify_environment(az('Platform-Core', 'vm1'), {})
     assert (env, source) == ('test', 'tag Environment=Test on resource group Platform-Core')
 
