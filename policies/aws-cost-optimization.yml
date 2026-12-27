@@ -1938,3 +1938,146 @@ policies:
       category: cost-optimization
       severity: medium
       tier: free
+
+  # --- CloudWatch and related-API filters (PointFive batch 5, LeftSize/leftsize-action#39) ---
+
+  - name: leftsize-idle-sagemaker-endpoint
+    description: |
+      Find SageMaker AI real-time endpoints (InService, older than 14 days) with at least one
+      variant on instances and no Invocations in the last 14 days, summed over every
+      CloudWatch series of the endpoint (all production and shadow variants).
+
+      Instance-based endpoints bill every instance hour, used or not (ml.m5.large: $0.115 an
+      hour in us-east-1, about $84/month per instance). Not reported: asynchronous endpoints
+      (they don't publish Invocations and can scale to zero), endpoints with only serverless
+      variants (billed per request), and endpoints that host inference components (their
+      invocations are published per InferenceComponentName).
+
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/monitoring-cloudwatch.html
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/async-inference-monitor.html
+      Reference: https://aws.amazon.com/sagemaker/ai/pricing/
+    resource: aws.sagemaker-endpoint
+    filters:
+      - type: value
+        key: EndpointStatus
+        value: InService
+      # Sum of every datapoint of the 14 days over every series, not the latest sample: one
+      # request at any time keeps the endpoint. Invocations is only published when there are
+      # requests, so "no series" is 0; the filter skips endpoints younger than the window.
+      - type: sagemaker-endpoint-idle
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-idle-network-firewall
+    description: |
+      Find AWS Network Firewall firewalls (status READY) whose endpoints received no packets
+      in the last 14 days: the CloudWatch ReceivedPackets Sum over every series of the
+      firewall (per Availability Zone and engine) is 0, and every firewall endpoint is older
+      than 14 days.
+
+      Each firewall endpoint bills $0.395 an hour in us-east-1 (about $288/month per
+      Availability Zone) whether traffic flows or not. Not reported: firewalls attached to a
+      transit gateway or a NAT gateway, and firewalls with VPC endpoint associations
+      (secondary endpoints): their traffic can't be read from the firewall's own series
+      with certainty.
+
+      Reference: https://docs.aws.amazon.com/network-firewall/latest/developerguide/monitoring-cloudwatch.html
+      Reference: https://aws.amazon.com/network-firewall/pricing/
+    resource: aws.firewall
+    filters:
+      - type: value
+        key: FirewallStatus.Status
+        value: READY
+      - type: value
+        key: TransitGatewayId
+        value: absent
+      - type: value
+        key: NatGatewayMappings
+        value: empty
+      - or:
+          - type: value
+            key: NumberOfAssociations
+            value: absent
+          - type: value
+            key: NumberOfAssociations
+            value: 0
+      # Sum over the whole window, not the latest sample. ReceivedPackets is only published
+      # when nonzero, so "no series" is 0; the filter requires every endpoint to be older
+      # than the window.
+      - type: firewall-no-traffic
+        metric: ReceivedPackets
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-dms-replication-instance
+    description: |
+      Find available DMS replication instances older than 14 days that no task used in the
+      last 14 days: every task on the instance is stopped, failed or ready and last started,
+      stopped or loaded more than 14 days ago, or the instance has no tasks at all.
+
+      A replication instance bills every hour until it is deleted; it can't be stopped
+      (dms.t3.medium $0.0745, dms.c5.large $0.119, dms.r5.large $0.176 an hour in us-east-1,
+      double for Multi-AZ, plus storage). Instance metrics such as CPU say nothing about
+      migrations, so task status and dates are the signal. Instances in the free tier
+      (FreeUntil in the future) and DMS Serverless are not reported.
+
+      Reference: https://docs.aws.amazon.com/dms/latest/APIReference/API_ReplicationTask.html
+      Reference: https://aws.amazon.com/dms/pricing/
+    resource: aws.dms-instance
+    filters:
+      - type: value
+        key: ReplicationInstanceStatus
+        value: available
+      - type: value
+        key: InstanceCreateTime
+        value_type: age
+        op: greater-than
+        value: 14
+      - type: dms-instance-no-task-activity
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-efs-no-cold-storage-lifecycle
+    description: |
+      Find available EFS file systems older than 30 days with at least 100 GiB in the
+      Standard storage class and a lifecycle configuration that moves nothing to Infrequent
+      Access or Archive (no TransitionToIA and no TransitionToArchive policy).
+
+      Standard costs $0.30 per GB-month in us-east-1, Infrequent Access $0.016 (Elastic
+      throughput; $0.025 with Bursting or Provisioned) and Archive $0.008, plus $0.01 per GB
+      read from IA. EFS meters storage in binary GB (GiB). How much moves depends on how
+      much data goes unread; the saving is an upper bound. File systems created through the
+      API, CLI or IaC have no lifecycle policy unless one is set.
+
+      Reference: https://docs.aws.amazon.com/efs/latest/ug/lifecycle-management-efs.html
+      Reference: https://docs.aws.amazon.com/efs/latest/ug/features.html
+      Reference: https://aws.amazon.com/efs/pricing/
+    resource: aws.efs
+    filters:
+      - type: value
+        key: LifeCycleState
+        value: available
+      - type: value
+        key: CreationTime
+        value_type: age
+        op: greater-than
+        value: 30
+      # 100 GiB (EFS bills binary GB): below that the saving is at most about $28/month
+      - type: value
+        key: SizeInBytes.ValueInStandard
+        op: gte
+        value: 107374182400
+      - type: efs-cold-tier-missing
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
