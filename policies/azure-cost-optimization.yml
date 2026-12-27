@@ -882,6 +882,74 @@ policies:
       severity: medium
       tier: free
 
+  # Azure Machine Learning compute clusters that keep nodes when no job runs
+  - name: leftsize-ml-compute-cluster-min-nodes
+    description: |
+      Find Azure Machine Learning compute clusters (AmlCompute) with a minimum
+      node count above 0. A cluster never scales below its minimum, so those
+      nodes stay allocated, and billed at the VM price, while no job runs.
+      Azure Machine Learning adds no charge of its own: a cluster costs what its
+      VMs cost (Standard_DS3_v2, Linux, eastus: $0.293/h, about $214 a month per
+      node). With a minimum of 0 the cluster scales to zero after the idle time
+      before scale-down (default 120 seconds); the only cost is that the first
+      job waits for a node to start.
+
+      All environments: clusters run batch training and pipeline jobs, where a
+      few minutes' start-up rarely matters; real-time inference runs on online
+      endpoints, not on clusters. Only clusters in provisioning state Succeeded.
+      One finding per cluster (its ARM id is the compute's).
+
+      Reference: https://learn.microsoft.com/azure/machine-learning/how-to-create-attach-compute-cluster
+      Reference: https://azure.microsoft.com/pricing/details/machine-learning/
+    resource: azure.machine-learning-compute
+    filters:
+      - type: value
+        key: 'properties.computeType'
+        value: 'AmlCompute'
+      - type: value
+        key: 'properties.provisioningState'
+        value: 'Succeeded'
+      - type: value
+        key: 'properties.properties.scaleSettings.minNodeCount'
+        value_type: integer
+        op: gt
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # Azure Machine Learning compute instances that run until someone stops them
+  - name: leftsize-ml-compute-instance-no-idle-shutdown
+    description: |
+      Find running Azure Machine Learning compute instances with no idle
+      shutdown (idleTimeBeforeShutdown) and no enabled stop schedule. A compute
+      instance is billed at its VM price while it runs, used or not, until
+      someone stops it. Idle shutdown stops it after 15 minutes to 3 days
+      without notebooks, terminals, jobs, VS Code connections or custom
+      applications.
+
+      All environments: a compute instance is a personal development
+      workstation, not a production host. Only state Running (JobRunning,
+      stopped and failed instances are skipped). An instance whose properties
+      can't be read is skipped, never reported as missing a shutdown.
+      One finding per compute instance.
+
+      Reference: https://learn.microsoft.com/azure/machine-learning/how-to-create-compute-instance#configure-idle-shutdown
+    resource: azure.machine-learning-compute
+    filters:
+      - type: value
+        key: 'properties.computeType'
+        value: 'ComputeInstance'
+      - type: value
+        key: 'properties.properties.state'
+        value: 'Running'
+      - type: no-idle-shutdown
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
   # SFTP enabled on a storage account - flat hourly charge, used or not
   - name: leftsize-storage-sftp-enabled
     description: |

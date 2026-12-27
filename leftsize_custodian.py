@@ -70,7 +70,8 @@ def _scanned_where(manager) -> dict:
         region = getattr(config, "region", None)
         account_id = getattr(config, "account_id", None)
         return {"region": region, "account": account_id} if region and account_id else {}
-    if not module.startswith("c7n_azure"):
+    # leftsize_azure: LeftSize's own Azure resource types (azure.machine-learning-compute)
+    if not module.startswith(("c7n_azure", "leftsize_azure")):
         return {}
     try:
         from c7n.utils import local_session
