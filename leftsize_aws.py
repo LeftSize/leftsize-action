@@ -17,19 +17,41 @@ that wrapper, see `custodian_command` in run.py).
   publish to AWS/EC2CapacityReservations every 5 minutes with dimension
   CapacityReservationId (UsedInstanceCount, AvailableInstanceCount, TotalInstanceCount,
   InstanceUtilization); the policy names the namespace.
+- `serverless-v2-auto-pause` filter (`aws.rds-cluster`): Aurora clusters on an engine
+  version that accepts a minimum capacity of 0 ACUs, whose DB instances are all
+  db.serverless (one DescribeDBInstances listing per batch of clusters).
+- `idle-auto-stop-missing` filter (`aws.sagemaker-notebook`): notebook instances without a
+  lifecycle configuration, with one that no longer exists, or whose OnStart script has no
+  idle auto-stop.
+- `sole-volume-snapshot` filter (`aws.ebs-snapshot`): snapshots that are the only
+  standard-tier snapshot of their volume (archiving them frees all their blocks).
+- `snapshot-not-shared` filter (`aws.ebs-snapshot`): snapshots without createVolumePermission
+  grants (shared accounts lose access when a snapshot is archived).
+- `not-in-launch-template` filter (`aws.ebs-snapshot`): snapshots no launch template refers
+  to (default and latest version of every template; ec2:DescribeLaunchTemplateVersions).
+
+A failed API call in these filters raises (except a deleted lifecycle configuration, which
+counts as none): the rule fails for that Region (a scan problem)
+instead of reporting resources whose details couldn't be read.
 """
 
+import base64
+import binascii
 import datetime
 import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from botocore.exceptions import ClientError
 from c7n.filters import Filter
 from c7n.filters.metrics import MetricsFilter
 from c7n.manager import resources
 from c7n.query import DescribeSource, QueryResourceManager, TypeInfo
+from c7n.resources.ebs import Snapshot
 from c7n.resources.ec2 import CapacityReservation
+from c7n.resources.rdscluster import RDSCluster
 from c7n.resources.resource_map import ResourceMap
+from c7n.resources.sagemaker import NotebookInstance
 from c7n.resources.vpc import NATGateway
 from c7n.utils import local_session, type_schema
 
@@ -299,3 +321,288 @@ class CapacityReservationMetrics(MetricsFilter):
 
     def get_dimensions(self, resource: Dict[str, Any]) -> List[Dict[str, str]]:
         return [{'Name': 'CapacityReservationId', 'Value': resource['CapacityReservationId']}]
+
+
+# --- Aurora Serverless v2 auto-pause (PointFive batch 4) ---
+
+# Lowest minor version per major that accepts a minimum capacity of 0 ACUs, from the
+# capacity table in the Aurora User Guide (checked 2026-12-27):
+# https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html#aurora-serverless-v2.how-it-works.capacity
+# A major version missing here (e.g. a future PostgreSQL 19) is treated as unsupported until
+# the table is reviewed: no finding rather than advice the API may refuse.
+AURORA_POSTGRESQL_AUTO_PAUSE = {13: 15, 14: 12, 15: 7, 16: 3, 17: 4, 18: 3}
+# Aurora MySQL engine version strings (Aurora User Guide, "Checking Aurora MySQL version numbers"):
+# version 3 is "8.0.mysql_aurora.3.08.0" (3.08.0 and higher support 0 ACUs); version 8.4 is
+# "8.4.mysql_aurora.8.4.7" (the capacity table lists 8.4.10 and higher). Version 2 ("5.7...")
+# never does. Each family has its own pattern: comparing 8.4.7 as a tuple against 3.08.0 would
+# wrongly pass. A bare "8.4.10" is accepted too (the simplified number in the docs/console).
+# https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Updates.Versions.html
+AURORA_MYSQL_3_AUTO_PAUSE = 8  # minor version of Aurora MySQL 3.x
+AURORA_MYSQL_84_AUTO_PAUSE = 10
+_MYSQL_3 = re.compile(r'^8\.0\.mysql_aurora\.3\.(\d+)\.\d+$')
+_MYSQL_84 = re.compile(r'^8\.4\.(?:mysql_aurora\.8\.4\.)?(\d+)$')
+_POSTGRESQL = re.compile(r'^(\d+)\.(\d+)(?:\.\d+)?$')
+
+
+def supports_auto_pause(engine: Optional[str], version: Optional[str]) -> bool:
+    """Whether an Aurora engine version accepts MinCapacity 0 (auto-pause)."""
+    version = (version or '').strip()
+    if engine == 'aurora-mysql':
+        m = _MYSQL_3.match(version)
+        if m:
+            return int(m.group(1)) >= AURORA_MYSQL_3_AUTO_PAUSE
+        m = _MYSQL_84.match(version)
+        return bool(m) and int(m.group(1)) >= AURORA_MYSQL_84_AUTO_PAUSE
+    if engine == 'aurora-postgresql':
+        m = _POSTGRESQL.match(version)
+        if not m:
+            return False
+        major, minor = int(m.group(1)), int(m.group(2))
+        return major in AURORA_POSTGRESQL_AUTO_PAUSE and minor >= AURORA_POSTGRESQL_AUTO_PAUSE[major]
+    return False
+
+
+def cluster_instance_classes(client: Any, cluster_ids: List[str]) -> Dict[str, List[str]]:
+    """{cluster identifier: [instance class of each DB instance]} for these clusters."""
+    classes: Dict[str, List[str]] = {}
+    for i in range(0, len(cluster_ids), 50):
+        chunk = cluster_ids[i:i + 50]
+        for page in client.get_paginator('describe_db_instances').paginate(
+                Filters=[{'Name': 'db-cluster-id', 'Values': chunk}]):
+            for instance in page.get('DBInstances', []):
+                cluster = instance.get('DBClusterIdentifier')
+                if cluster:
+                    classes.setdefault(cluster, []).append(instance.get('DBInstanceClass') or '')
+    return classes
+
+
+@RDSCluster.filter_registry.register('serverless-v2-auto-pause')
+class ServerlessV2AutoPauseFilter(Filter):
+    """Aurora clusters that could auto-pause with a minimum capacity of 0 ACUs: the engine
+    version supports it and every DB instance is db.serverless (in a cluster with a
+    provisioned instance the writer never pauses). Clusters without instances cost no
+    compute and are not matched. Sets `c7n:serverless-instances` (the instance count).
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: serverless-v2-auto-pause
+    """
+
+    schema = type_schema('serverless-v2-auto-pause')
+    permissions = ('rds:DescribeDBInstances',)
+    annotation_key = 'c7n:serverless-instances'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        candidates = [r for r in resources if supports_auto_pause(r.get('Engine'), r.get('EngineVersion'))]
+        if not candidates:
+            return []
+        client = local_session(self.manager.session_factory).client('rds')
+        classes = cluster_instance_classes(client, [r['DBClusterIdentifier'] for r in candidates])
+        matched = []
+        for resource in candidates:
+            found = classes.get(resource['DBClusterIdentifier'], [])
+            if found and all(c == 'db.serverless' for c in found):
+                resource[self.annotation_key] = len(found)
+                matched.append(resource)
+        return matched
+
+
+# --- SageMaker notebook idle auto-stop (PointFive batch 4) ---
+
+# Words an idle auto-stop OnStart script contains: AWS's auto-stop-idle sample (autostop.py,
+# --time IDLE_TIME) and hand-written variants calling StopNotebookInstance
+AUTO_STOP_MARKERS = ('autostop', 'auto-stop', 'auto_stop', 'idle', 'stopnotebookinstance',
+                     'stop-notebook-instance', 'stop_notebook_instance')
+
+
+def has_idle_auto_stop(lifecycle_config: Dict[str, Any]) -> bool:
+    """Whether a lifecycle configuration's OnStart script sets up an idle auto-stop.
+
+    OnCreate is ignored: it runs once, and a cron entry it adds is gone after a restart.
+    A script that can't be decoded counts as having one (not reported).
+    """
+    for script in lifecycle_config.get('OnStart') or []:
+        try:
+            text = base64.b64decode(script.get('Content') or '', validate=True).decode('utf-8')
+        except (binascii.Error, ValueError):
+            return True
+        lowered = text.lower()
+        if any(marker in lowered for marker in AUTO_STOP_MARKERS):
+            return True
+    return False
+
+
+@NotebookInstance.filter_registry.register('idle-auto-stop-missing')
+class IdleAutoStopMissingFilter(Filter):
+    """Notebook instances without an idle auto-stop: no lifecycle configuration, one that no
+    longer exists, or one whose OnStart script has none (see has_idle_auto_stop). Each
+    configuration is read once.
+    Sets `c7n:lifecycle-config` to the configuration name, or None.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: idle-auto-stop-missing
+    """
+
+    schema = type_schema('idle-auto-stop-missing')
+    permissions = ('sagemaker:DescribeNotebookInstanceLifecycleConfig',)
+    annotation_key = 'c7n:lifecycle-config'
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        client = None
+        auto_stop: Dict[str, bool] = {}
+        matched = []
+        for resource in resources:
+            name = resource.get('NotebookInstanceLifecycleConfigName')
+            resource[self.annotation_key] = name or None
+            if not name:
+                matched.append(resource)
+                continue
+            if name not in auto_stop:
+                client = client or local_session(self.manager.session_factory).client('sagemaker')
+                try:
+                    config = client.describe_notebook_instance_lifecycle_config(
+                        NotebookInstanceLifecycleConfigName=name)
+                except ClientError as e:
+                    # A configuration deleted after it was attached: SageMaker answers a
+                    # ValidationException ("Unable to describe ..."). Such a notebook has no
+                    # idle auto-stop; any other error raises (the rule fails for the Region).
+                    if e.response.get('Error', {}).get('Code') != 'ValidationException':
+                        raise
+                    config = {}
+                auto_stop[name] = has_idle_auto_stop(config)
+            if not auto_stop[name]:
+                matched.append(resource)
+        return matched
+
+
+# --- EBS snapshot archive candidates (PointFive batch 4) ---
+
+PLACEHOLDER_VOLUME = 'vol-ffffffff'
+
+
+def standard_snapshot_counts(client: Any, volume_ids: List[str]) -> Dict[str, int]:
+    """{volume id: number of this account's snapshots of it that are not archived}, any state."""
+    counts: Dict[str, int] = {}
+    for i in range(0, len(volume_ids), 200):
+        chunk = volume_ids[i:i + 200]
+        for page in client.get_paginator('describe_snapshots').paginate(
+                OwnerIds=['self'], Filters=[{'Name': 'volume-id', 'Values': chunk}]):
+            for snapshot in page.get('Snapshots', []):
+                if snapshot.get('StorageTier') == 'archive':
+                    continue
+                volume = snapshot.get('VolumeId')
+                counts[volume] = counts.get(volume, 0) + 1
+    return counts
+
+
+@Snapshot.filter_registry.register('sole-volume-snapshot')
+class SoleVolumeSnapshotFilter(Filter):
+    """Snapshots that are the only standard-tier snapshot of their source volume.
+
+    Archiving converts a snapshot to a full snapshot; blocks a later or earlier snapshot of
+    the same volume still references stay billed in the standard tier, so archiving one of
+    several incremental snapshots can raise the bill. For the only snapshot of a volume the
+    full size equals its standard-tier size and archiving frees all of it. Archived
+    snapshots of the volume don't count (they are full and share no blocks). Copies
+    (placeholder volume vol-ffffffff) are never matched.
+    https://docs.aws.amazon.com/ebs/latest/userguide/archiving-guidelines.html
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: sole-volume-snapshot
+    """
+
+    schema = type_schema('sole-volume-snapshot')
+    permissions = ('ec2:DescribeSnapshots',)
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        candidates = [r for r in resources if r.get('VolumeId') and r['VolumeId'] != PLACEHOLDER_VOLUME]
+        if not candidates:
+            return []
+        client = local_session(self.manager.session_factory).client('ec2')
+        counts = standard_snapshot_counts(client, sorted({r['VolumeId'] for r in candidates}))
+        return [r for r in candidates if counts.get(r['VolumeId'], 0) == 1]
+
+
+@Snapshot.filter_registry.register('snapshot-not-shared')
+class SnapshotNotSharedFilter(Filter):
+    """Snapshots not shared with any account or made public (no createVolumePermission).
+
+    Unlike `not: [cross-account]`, a failed DescribeSnapshotAttribute raises instead of
+    counting the snapshot as unshared.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: snapshot-not-shared
+    """
+
+    schema = type_schema('snapshot-not-shared')
+    permissions = ('ec2:DescribeSnapshotAttribute',)
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        if not resources:
+            return []
+        client = local_session(self.manager.session_factory).client('ec2')
+        matched = []
+        for resource in resources:
+            grants = client.describe_snapshot_attribute(
+                SnapshotId=resource['SnapshotId'], Attribute='createVolumePermission',
+            ).get('CreateVolumePermissions') or []
+            if not grants:
+                matched.append(resource)
+        return matched
+
+
+def launch_template_snapshot_ids(client: Any) -> set:
+    """Snapshot IDs in the block device mappings of the default and latest version of every
+    launch template in the Region (one paginated DescribeLaunchTemplateVersions call: without
+    a template ID, Versions $Latest/$Default cover all templates)."""
+    ids = set()
+    for page in client.get_paginator('describe_launch_template_versions').paginate(
+            Versions=['$Latest', '$Default']):
+        for version in page.get('LaunchTemplateVersions', []):
+            for mapping in (version.get('LaunchTemplateData') or {}).get('BlockDeviceMappings') or []:
+                snapshot = (mapping.get('Ebs') or {}).get('SnapshotId')
+                if snapshot:
+                    ids.add(snapshot)
+    return ids
+
+
+@Snapshot.filter_registry.register('not-in-launch-template')
+class NotInLaunchTemplateFilter(Filter):
+    """Snapshots no launch template refers to (default and latest version of every template).
+
+    c7n's `unused` filter only reads launch templates an Auto Scaling group uses; templates
+    used by EC2 Fleet, Spot Fleet, Batch or run-instances are missed. An archived snapshot
+    can't be used in a block device mapping, so launches from such a template would fail.
+    Older pinned versions are not read. A failed call raises.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: not-in-launch-template
+    """
+
+    schema = type_schema('not-in-launch-template')
+    permissions = ('ec2:DescribeLaunchTemplateVersions',)
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        if not resources:
+            return []
+        used = launch_template_snapshot_ids(local_session(self.manager.session_factory).client('ec2'))
+        return [r for r in resources if r['SnapshotId'] not in used]

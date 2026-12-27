@@ -1600,6 +1600,8 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
             or resource.get('NatGatewayId')
             or resource.get('CapacityReservationId')
             or resource.get('HostId')
+            or resource.get('NotebookInstanceName')
+            or resource.get('computeEnvironmentName')
             or ''
         )
     return name
@@ -2104,6 +2106,7 @@ POLICY_POST_FILTERS = {
     'leftsize-sql-backup-geo-redundant-nonprod': _non_production_only,
     'leftsize-snapshot-full-not-incremental': _full_snapshots_worth_converting,
     'leftsize-app-gateway-min-capacity-high': _app_gateways_min_above_peak,
+    'leftsize-aurora-serverless-v2-no-auto-pause': _non_production_only,
     # Non-production first: it needs no API calls and leaves fewer VMs for the schedule lookup
     'leftsize-vm-scheduled-shutdown-missing':
         lambda resources, config: _vms_without_shutdown_schedule(_non_production_only(resources, config), config),
@@ -2194,6 +2197,15 @@ def extract_resource_id(resource: Dict[str, Any], config: Dict[str, Any]) -> str
             # Construct ARN-style ID for S3 buckets
             return f"arn:aws:s3:::{bucket_name}"
         
+        # SageMaker notebook instances: built from the name, not NotebookInstanceArn, so
+        # templates get the name exactly as the API takes it (the ARN may differ in case);
+        # the account comes from the ARN (templates read AccountId from it)
+        if resource.get('NotebookInstanceName') and 'NotebookInstanceStatus' in resource:
+            region = resource.get('Region', default_aws_region(config))
+            arn_parts = (resource.get('NotebookInstanceArn') or '').split(':')
+            account = arn_parts[4] if len(arn_parts) > 4 else ''
+            return f"arn:aws:sagemaker:{region}:{account}:notebook-instance/{resource['NotebookInstanceName']}"
+
         # EC2 instances use 'InstanceId'
         if resource.get('InstanceId'):
             instance_id = resource['InstanceId']
@@ -2445,7 +2457,20 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'aws.ebs': {'volumeId': ['VolumeId'], 'volumeType': ['VolumeType'], 'volumeSize': ['Size'],
                 'iops': ['Iops'], 'provisionedIops': ['Iops'], 'availabilityZone': ['AvailabilityZone'],
                 'instanceId': ['Attachments[].InstanceId'], 'deviceName': ['Attachments[].Device']},
-    'aws.ebs-snapshot': {'volumeId': ['VolumeId'], 'volumeSize': ['VolumeSize']},
+    'aws.ebs-snapshot': {'volumeId': ['VolumeId'], 'volumeSize': ['VolumeSize'],
+                         'storageTier': ['StorageTier'], 'startTime': ['StartTime'],
+                         'fullSnapshotSizeBytes': ['FullSnapshotSizeInBytes'],
+                         'description': ['Description']},
+    'aws.rds-cluster': {'engine': ['Engine'], 'engineVersion': ['EngineVersion'],
+                        'minCapacity': ['ServerlessV2ScalingConfiguration.MinCapacity'],
+                        'maxCapacity': ['ServerlessV2ScalingConfiguration.MaxCapacity'],
+                        'serverlessInstances': ['c7n:serverless-instances'],
+                        'storageType': ['StorageType']},
+    'aws.sagemaker-notebook': {'instanceType': ['InstanceType'],
+                               'lifecycleConfig': ['NotebookInstanceLifecycleConfigName'],
+                               'directInternetAccess': ['DirectInternetAccess'],
+                               'roleArn': ['RoleArn'], 'volumeSizeGb': ['VolumeSizeInGB'],
+                               'platformIdentifier': ['PlatformIdentifier']},
     'aws.network-addr': {'ipAddress': ['PublicIp'], 'instanceId': ['InstanceId']},
     'aws.vpc-endpoint': {'vpcEndpointType': ['VpcEndpointType'], 'serviceName': ['ServiceName']},
     'aws.cache-cluster': {'engine': ['Engine'], 'engineVersion': ['EngineVersion'],
@@ -2463,7 +2488,12 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'aws.lambda': {'runtime': ['Runtime'], 'functionName': ['FunctionName'], 'memory': ['MemorySize']},
     'aws.batch-compute': {'imageType': ['computeResources.ec2Configuration[].imageType'],
                           'allocationStrategy': ['computeResources.allocationStrategy'],
-                          'orchestrationType': ['containerOrchestrationType']},
+                          'orchestrationType': ['containerOrchestrationType'],
+                          'state': ['state'], 'computeType': ['computeResources.type'],
+                          'minvCpus': ['computeResources.minvCpus'],
+                          'maxvCpus': ['computeResources.maxvCpus'],
+                          'desiredvCpus': ['computeResources.desiredvCpus'],
+                          'instanceTypes': ['computeResources.instanceTypes[]']},
     'aws.ec2': {'imageId': ['ImageId'], 'instanceType': ['InstanceType'], 'instanceId': ['InstanceId'],
                 'platform': ['PlatformDetails'],
                 'availabilityZone': ['Placement.AvailabilityZone'], 'vpcId': ['VpcId'],

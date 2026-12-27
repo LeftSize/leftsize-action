@@ -3,6 +3,7 @@ Runs the AWS cost-optimization policies through Cloud Custodian's real filter
 chain, with only the AWS API calls (CloudWatch, related-resource lookups) stubbed.
 Non-production rules then go through the runner's environment post-filter.
 """
+import base64
 import sys
 
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 import yaml
+from botocore.exceptions import ClientError
 
 from c7n.config import Config
 from c7n.manager import resources as registry
@@ -19,6 +21,7 @@ from c7n.resources import load_resources
 
 load_resources(('aws.*',))
 import c7n.filters.metrics as metrics  # noqa: E402
+import c7n.resources.ebs as ebs  # noqa: E402
 import c7n.resources.rds as rds  # noqa: E402
 import c7n.resources.vpc as vpc  # noqa: E402
 
@@ -524,6 +527,246 @@ def test_unused_capacity_reservation_queries_its_own_series(cloudwatch: FakeClou
     assert call['EndTime'] - call['StartTime'] == timedelta(days=7)
 
 
+# --- Configuration that keeps capacity running (PointFive batch 4, #38) -------------------
+
+B4_ACCOUNT = '123456789012'
+
+
+def run_b4(policy: str, resource: Dict[str, Any]) -> bool:
+    """Custodian's filter chain with {account_id} expanded (as `custodian run` does), then the
+    runner's post-filter when the rule has one (non-production rules)."""
+    p = Policy(DOCS[policy], Config.empty(region='eu-west-1', account_id=B4_ACCOUNT))
+    p.expand_variables(p.get_variables())
+    matched = p.resource_manager.filter_resources([resource])
+    post = runner.POLICY_POST_FILTERS.get(policy)
+    if post:
+        matched = post(matched, {'cloud_provider': 'aws'})
+    return bool(matched)
+
+
+class FakeAws:
+    """The RDS, SageMaker and EC2 calls of the batch 4 filters (one object plays every client)."""
+
+    def __init__(self) -> None:
+        self.db_instances: List[Dict[str, Any]] = []
+        self.lifecycle_configs: Dict[str, Dict[str, Any]] = {}
+        self.snapshots: List[Dict[str, Any]] = []
+        self.grants: Dict[str, List[Dict[str, str]]] = {}
+        self.launch_template_versions: List[Dict[str, Any]] = []
+        self.calls: List[Any] = []
+        self.fail: Optional[str] = None
+
+    def client(self, name: str) -> 'FakeAws':
+        assert name in ('rds', 'sagemaker', 'ec2')
+        return self
+
+    def get_paginator(self, name: str) -> 'FakeAws':
+        self.paginator = name
+        return self
+
+    def paginate(self, **params: Any) -> Iterator[Dict[str, Any]]:
+        self.calls.append((self.paginator, params))
+        if self.fail == self.paginator:
+            raise RuntimeError('AccessDenied')
+        if self.paginator == 'describe_launch_template_versions':
+            assert params == {'Versions': ['$Latest', '$Default']}
+            yield {'LaunchTemplateVersions': self.launch_template_versions}
+            return
+        values = params['Filters'][0]['Values']
+        if self.paginator == 'describe_db_instances':
+            assert params['Filters'][0]['Name'] == 'db-cluster-id'
+            yield {'DBInstances': [i for i in self.db_instances if i['DBClusterIdentifier'] in values]}
+        else:
+            assert self.paginator == 'describe_snapshots' and params['OwnerIds'] == ['self']
+            assert params['Filters'][0]['Name'] == 'volume-id'
+            yield {'Snapshots': [s for s in self.snapshots if s['VolumeId'] in values]}
+
+    def describe_notebook_instance_lifecycle_config(self, **params: Any) -> Dict[str, Any]:
+        self.calls.append(('describe_notebook_instance_lifecycle_config', params))
+        if self.fail == 'lifecycle':
+            raise RuntimeError('AccessDenied')
+        name = params['NotebookInstanceLifecycleConfigName']
+        if name not in self.lifecycle_configs:
+            raise ClientError({'Error': {'Code': 'ValidationException',
+                                         'Message': f'Unable to describe Notebook Instance Lifecycle Config {name}'}},
+                              'DescribeNotebookInstanceLifecycleConfig')
+        return self.lifecycle_configs[name]
+
+    def describe_snapshot_attribute(self, **params: Any) -> Dict[str, Any]:
+        self.calls.append(('describe_snapshot_attribute', params))
+        assert params['Attribute'] == 'createVolumePermission'
+        if self.fail == 'attribute':
+            raise RuntimeError('AccessDenied')
+        return {'SnapshotId': params['SnapshotId'], 'CreateVolumePermissions': self.grants.get(params['SnapshotId'], [])}
+
+
+@pytest.fixture
+def fake_aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAws]:
+    aws = FakeAws()
+    monkeypatch.setattr(leftsize_aws, 'local_session', lambda factory: aws)  # type: ignore[arg-type]
+    yield aws
+
+
+# Aurora Serverless v2 without auto-pause
+
+def aurora_cluster(**extra: Any) -> Dict[str, Any]:
+    return dict({'DBClusterIdentifier': 'orders-dev', 'Engine': 'aurora-postgresql', 'EngineVersion': '16.6',
+                 'EngineMode': 'provisioned', 'Status': 'available',
+                 'ServerlessV2ScalingConfiguration': {'MinCapacity': 0.5, 'MaxCapacity': 8.0},
+                 'DBClusterArn': f'arn:aws:rds:eu-west-1:{B4_ACCOUNT}:cluster:orders-dev', 'TagList': []}, **extra)
+
+
+def serverless_members(aws: FakeAws, cluster: str = 'orders-dev', classes: Optional[List[str]] = None) -> None:
+    for i, c in enumerate(classes if classes is not None else ['db.serverless']):
+        aws.db_instances.append({'DBInstanceIdentifier': f'{cluster}-{i}', 'DBClusterIdentifier': cluster,
+                                 'DBInstanceClass': c})
+
+
+@pytest.mark.parametrize('engine, version, expected', [
+    ('aurora-mysql', '8.0.mysql_aurora.3.08.0', True),
+    ('aurora-mysql', '8.0.mysql_aurora.3.07.1', False),
+    ('aurora-mysql', '8.0.mysql_aurora.3.10.2', True),
+    ('aurora-mysql', '8.0.mysql_aurora.3.8.0', True),
+    ('aurora-mysql', '5.7.mysql_aurora.2.12.3', False),
+    ('aurora-mysql', '8.4.10', True),
+    ('aurora-mysql', '8.4.9', False),
+    ('aurora-mysql', '8.4.7', False),
+    ('aurora-mysql', '8.4.12', True),
+    # The form the RDS API returns for 8.4: not to be compared as 3.x (8.4.7 > 3.08.0)
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.7', False),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.9', False),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.10', True),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.11', True),
+    ('aurora-mysql', '8.0.mysql_aurora.3.07.9', False),
+    ('aurora-mysql', '5.7.mysql_aurora.3.08.0', False),
+    ('aurora-postgresql', '13.15', True),
+    ('aurora-postgresql', '13.14', False),
+    ('aurora-postgresql', '14.12', True),
+    ('aurora-postgresql', '14.11', False),
+    ('aurora-postgresql', '15.7', True),
+    ('aurora-postgresql', '15.6', False),
+    ('aurora-postgresql', '16.3', True),
+    ('aurora-postgresql', '16.2', False),
+    ('aurora-postgresql', '17.4', True),
+    ('aurora-postgresql', '18.3', True),
+    ('aurora-postgresql', '18.2', False),
+    ('aurora-postgresql', '12.22', False),
+    ('aurora-postgresql', '19.1', False),  # not in the reviewed table yet
+    ('aurora-postgresql', 'garbage', False),
+    ('aurora-postgresql', None, False),
+    ('postgres', '16.6', False),
+])
+def test_aurora_auto_pause_versions(engine: str, version: Optional[str], expected: bool) -> None:
+    assert leftsize_aws.supports_auto_pause(engine, version) is expected
+
+
+@pytest.mark.parametrize('label, extra, classes, expected', [
+    ('dev cluster, min 0.5 ACU, supported version', {}, None, True),
+    ('min already 0', {'ServerlessV2ScalingConfiguration': {'MinCapacity': 0.0, 'MaxCapacity': 8.0,
+                                                           'SecondsUntilAutoPause': 300}}, None, False),
+    ('unsupported version', {'EngineVersion': '16.2'}, None, False),
+    ('aurora-mysql 3.08', {'Engine': 'aurora-mysql', 'EngineVersion': '8.0.mysql_aurora.3.08.0'}, None, True),
+    ('no Serverless v2 scaling (provisioned only)', {'ServerlessV2ScalingConfiguration': None}, None, False),
+    ('mixed: provisioned writer', {}, ['db.r6g.large', 'db.serverless'], False),
+    ('two serverless instances', {}, ['db.serverless', 'db.serverless'], True),
+    ('no instances', {}, [], False),
+    ('stopped', {'Status': 'stopped'}, None, False),
+    ('Serverless v1', {'EngineMode': 'serverless'}, None, False),
+    ('RDS for PostgreSQL Multi-AZ cluster', {'Engine': 'postgres'}, None, False),
+    ('production name', {'DBClusterIdentifier': 'orders-prod',
+                         'DBClusterArn': f'arn:aws:rds:eu-west-1:{B4_ACCOUNT}:cluster:orders-prod'}, None, False),
+    ('no environment signal', {'DBClusterIdentifier': 'orders',
+                               'DBClusterArn': f'arn:aws:rds:eu-west-1:{B4_ACCOUNT}:cluster:orders'}, None, False),
+    ('production tag beats dev name', {'TagList': [{'Key': 'Environment', 'Value': 'prod'}]}, None, False),
+])
+def test_aurora_serverless_v2_no_auto_pause(label: str, extra: Dict[str, Any], classes: Optional[List[str]],
+                                            expected: bool, fake_aws: FakeAws) -> None:
+    cluster = {k: v for k, v in aurora_cluster(**extra).items() if v is not None}
+    serverless_members(fake_aws, cluster['DBClusterIdentifier'], classes)
+    assert run_b4('leftsize-aurora-serverless-v2-no-auto-pause', cluster) is expected, label
+
+
+def test_aurora_min_capacity_boundary(fake_aws: FakeAws) -> None:
+    # 0 is auto-pause already; the smallest non-zero minimum is 0.5
+    serverless_members(fake_aws)
+    zero = aurora_cluster(ServerlessV2ScalingConfiguration={'MinCapacity': 0, 'MaxCapacity': 4})
+    half = aurora_cluster(ServerlessV2ScalingConfiguration={'MinCapacity': 0.5, 'MaxCapacity': 4})
+    assert run_b4('leftsize-aurora-serverless-v2-no-auto-pause', zero) is False
+    assert run_b4('leftsize-aurora-serverless-v2-no-auto-pause', half) is True
+
+
+def test_aurora_lists_instances_of_supported_clusters_only(fake_aws: FakeAws) -> None:
+    serverless_members(fake_aws)
+    assert not run_b4('leftsize-aurora-serverless-v2-no-auto-pause', aurora_cluster(EngineVersion='15.4'))
+    assert fake_aws.calls == []  # unsupported version: no DescribeDBInstances
+    assert run_b4('leftsize-aurora-serverless-v2-no-auto-pause', aurora_cluster())
+    [(name, params)] = fake_aws.calls
+    assert name == 'describe_db_instances'
+    assert params['Filters'] == [{'Name': 'db-cluster-id', 'Values': ['orders-dev']}]
+
+
+def test_aurora_annotates_instance_count(fake_aws: FakeAws) -> None:
+    serverless_members(fake_aws, classes=['db.serverless', 'db.serverless'])
+    p = Policy(DOCS['leftsize-aurora-serverless-v2-no-auto-pause'], Config.empty(region='eu-west-1'))
+    [matched] = p.resource_manager.filter_resources([aurora_cluster()])
+    assert matched['c7n:serverless-instances'] == 2
+
+
+def test_aurora_failed_instance_listing_raises(fake_aws: FakeAws) -> None:
+    fake_aws.fail = 'describe_db_instances'
+    with pytest.raises(RuntimeError):
+        run_b4('leftsize-aurora-serverless-v2-no-auto-pause', aurora_cluster())
+
+
+def test_aurora_many_clusters_are_listed_in_chunks() -> None:
+    aws = FakeAws()
+    ids = [f'c{i}' for i in range(120)]
+    leftsize_aws.cluster_instance_classes(aws, ids)
+    assert [len(p['Filters'][0]['Values']) for _, p in aws.calls] == [50, 50, 20]
+
+
+# SageMaker notebooks without idle auto-stop
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+AWS_SAMPLE_ON_START = ('#!/bin/bash\nIDLE_TIME=3600\nwget https://example.com/autostop.py\n'
+                       '(crontab -l; echo "*/5 * * * * python autostop.py --time $IDLE_TIME") | crontab -\n')
+
+
+def notebook(**extra: Any) -> Dict[str, Any]:
+    return dict({'NotebookInstanceName': 'DataScience-1', 'NotebookInstanceStatus': 'InService',
+                 'InstanceType': 'ml.m5.xlarge', 'CreationTime': ago(30),
+                 'NotebookInstanceArn': f'arn:aws:sagemaker:eu-west-1:{B4_ACCOUNT}:notebook-instance/datascience-1',
+                 'Tags': []}, **extra)
+
+
+@pytest.mark.parametrize('label, extra, config, expected', [
+    ('no lifecycle configuration', {}, None, True),
+    ('lifecycle config without auto-stop', {'NotebookInstanceLifecycleConfigName': 'conda'},
+     {'OnStart': [{'Content': b64('#!/bin/bash\nconda env update -f env.yml\n')}]}, True),
+    ('AWS auto-stop-idle sample', {'NotebookInstanceLifecycleConfigName': 'autostop'},
+     {'OnStart': [{'Content': b64(AWS_SAMPLE_ON_START)}]}, False),
+    ('hand-written stop call', {'NotebookInstanceLifecycleConfigName': 'stopper'},
+     {'OnStart': [{'Content': b64('aws sagemaker stop-notebook-instance --notebook-instance-name x\n')}]}, False),
+    ('boto3 StopNotebookInstance', {'NotebookInstanceLifecycleConfigName': 'boto'},
+     {'OnStart': [{'Content': b64('client.stop_notebook_instance(NotebookInstanceName=n)\n')}]}, False),
+    ('auto-stop only in OnCreate (gone after a restart)', {'NotebookInstanceLifecycleConfigName': 'once'},
+     {'OnCreate': [{'Content': b64(AWS_SAMPLE_ON_START)}], 'OnStart': [{'Content': b64('echo hi')}]}, True),
+    ('config with no scripts', {'NotebookInstanceLifecycleConfigName': 'empty'}, {}, True),
+    ('undecodable OnStart', {'NotebookInstanceLifecycleConfigName': 'binary'},
+     {'OnStart': [{'Content': '***not base64***'}]}, False),
+    ('stopped', {'NotebookInstanceStatus': 'Stopped'}, None, False),
+    ('pending', {'NotebookInstanceStatus': 'Pending'}, None, False),
+])
+def test_sagemaker_notebook_no_auto_stop(label: str, extra: Dict[str, Any], config: Optional[Dict[str, Any]],
+                                         expected: bool, fake_aws: FakeAws) -> None:
+    if config is not None:
+        fake_aws.lifecycle_configs[extra['NotebookInstanceLifecycleConfigName']] = config
+    assert run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(**extra)) is expected, label
+
+
 @pytest.mark.parametrize('age, expected', [
     (timedelta(days=7, hours=-1), False),
     (timedelta(days=7, hours=1), True),
@@ -740,3 +983,210 @@ def test_inactive_workspace_reads_connection_status(monkeypatch: pytest.MonkeyPa
                                       for w in ('ws-old', 'ws-new', 'ws-never', 'ws-missing')])
     assert [w['WorkspaceId'] for w in found] == ['ws-old']
     assert sorted(client.calls[0]) == ['ws-missing', 'ws-never', 'ws-new', 'ws-old']
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=7, hours=-1), False),
+    (timedelta(days=7, hours=1), True),
+])
+def test_sagemaker_notebook_age_boundary(age: timedelta, expected: bool, fake_aws: FakeAws) -> None:
+    assert run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(CreationTime=NOW - age)) is expected
+
+
+def test_sagemaker_reads_each_lifecycle_config_once(fake_aws: FakeAws) -> None:
+    fake_aws.lifecycle_configs['conda'] = {'OnStart': [{'Content': b64('echo conda')}]}
+    p = Policy(DOCS['leftsize-sagemaker-notebook-no-auto-stop'], Config.empty(region='eu-west-1'))
+    nbs = [notebook(NotebookInstanceName=f'nb{i}', NotebookInstanceLifecycleConfigName='conda') for i in range(3)]
+    matched = p.resource_manager.filter_resources(nbs + [notebook()])
+    assert len(matched) == 4
+    assert [c for c in fake_aws.calls if c[0] == 'describe_notebook_instance_lifecycle_config'] == [
+        ('describe_notebook_instance_lifecycle_config', {'NotebookInstanceLifecycleConfigName': 'conda'})]
+    assert matched[-1]['c7n:lifecycle-config'] is None and matched[0]['c7n:lifecycle-config'] == 'conda'
+
+
+def test_sagemaker_deleted_lifecycle_config_counts_as_none(fake_aws: FakeAws) -> None:
+    assert run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(NotebookInstanceLifecycleConfigName='gone')) is True
+
+
+def test_sagemaker_other_client_error_raises(fake_aws: FakeAws, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(**params: Any) -> Dict[str, Any]:
+        raise ClientError({'Error': {'Code': 'AccessDeniedException', 'Message': 'no'}}, 'DescribeNotebookInstanceLifecycleConfig')
+    monkeypatch.setattr(fake_aws, 'describe_notebook_instance_lifecycle_config', denied)
+    with pytest.raises(ClientError):
+        run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(NotebookInstanceLifecycleConfigName='conda'))
+
+
+def test_sagemaker_failed_config_read_raises(fake_aws: FakeAws) -> None:
+    fake_aws.fail = 'lifecycle'
+    with pytest.raises(RuntimeError):
+        run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(NotebookInstanceLifecycleConfigName='conda'))
+
+
+# EBS snapshots to archive
+
+def ebs_snapshot(**extra: Any) -> Dict[str, Any]:
+    return dict({'SnapshotId': 'snap-0abc', 'VolumeId': 'vol-0abc', 'VolumeSize': 200, 'State': 'completed',
+                 'StorageTier': 'standard', 'StartTime': ago(120), 'OwnerId': B4_ACCOUNT, 'Progress': '100%',
+                 'Description': 'before the upgrade', 'Encrypted': True, 'Tags': []}, **extra)
+
+
+@pytest.fixture
+def snapshot_world(monkeypatch: pytest.MonkeyPatch, fake_aws: FakeAws) -> Iterator[Dict[str, Any]]:
+    """AMI/launch template snapshots, live volumes and the snapshot listing, all stubbed."""
+    world: Dict[str, Any] = {'used': set(), 'volumes': [{'VolumeId': 'vol-0abc'}], 'aws': fake_aws}
+    monkeypatch.setattr(ebs.SnapshotUnusedFilter, '_pull_asg_snapshots', lambda self: set())
+    monkeypatch.setattr(ebs.SnapshotUnusedFilter, '_pull_ami_snapshots', lambda self: world['used'])
+    monkeypatch.setattr(ebs.EBS, 'resources', lambda self, *a, **k: world['volumes'])
+    monkeypatch.setattr(ebs.EBS, 'get_resources',
+                        lambda self, ids, *a, **k: [v for v in world['volumes'] if v['VolumeId'] in ids])
+    yield world
+
+
+def archive(world: Dict[str, Any], snap: Dict[str, Any], others: Optional[List[Dict[str, Any]]] = None) -> bool:
+    world['aws'].snapshots = [snap] + (others or [])
+    return run_b4('leftsize-ebs-snapshot-archive-candidate', snap)
+
+
+@pytest.mark.parametrize('label, extra, expected', [
+    ('only snapshot of a live volume, 120 days', {}, True),
+    ('no StorageTier field', {'StorageTier': None}, True),
+    ('already archived', {'StorageTier': 'archive'}, False),
+    ('pending', {'State': 'pending'}, False),
+    ('error', {'State': 'error'}, False),
+    ('no OwnerId (c7n lists only own snapshots)', {'OwnerId': None}, False),
+    ('temporarily restored archive', {'RestoreExpiryTime': '2027-01-03T00:00:00+00:00'}, False),
+    ('copy (placeholder volume)', {'VolumeId': 'vol-ffffffff'}, False),
+    ('AWS Backup (description)', {'Description': 'This snapshot is created by the AWS Backup service for vol-0abc'}, False),
+    ('AWS Backup (tag)', {'Tags': [{'Key': 'aws:backup:source-resource', 'Value': 'arn:aws:ec2:...'}]}, False),
+    ('Data Lifecycle Manager', {'Tags': [{'Key': 'aws:dlm:lifecycle-policy-id', 'Value': 'policy-1'}]}, False),
+    ('no description', {'Description': None}, True),
+])
+def test_ebs_snapshot_archive_candidate(label: str, extra: Dict[str, Any], expected: bool,
+                                        snapshot_world: Dict[str, Any]) -> None:
+    snap = {k: v for k, v in ebs_snapshot(**extra).items() if v is not None}
+    assert archive(snapshot_world, snap) is expected, label
+
+
+@pytest.mark.parametrize('age, expected', [
+    (timedelta(days=90, hours=-1), False),
+    (timedelta(days=90, hours=1), True),
+])
+def test_ebs_snapshot_archive_age_boundary(age: timedelta, expected: bool, snapshot_world: Dict[str, Any]) -> None:
+    assert archive(snapshot_world, ebs_snapshot(StartTime=NOW - age)) is expected
+
+
+@pytest.mark.parametrize('size, expected', [(49, False), (50, True)])
+def test_ebs_snapshot_archive_size_floor_falls_back_to_volume_size(size: int, expected: bool,
+                                                                  snapshot_world: Dict[str, Any]) -> None:
+    assert archive(snapshot_world, ebs_snapshot(VolumeSize=size)) is expected
+
+
+@pytest.mark.parametrize('full_bytes, expected', [
+    (49_999_999_999, False),
+    (50_000_000_000, True),  # 50 GB, decimal as EBS bills snapshot storage
+    (3_000_000_000, False),  # a big volume holding little data
+])
+def test_ebs_snapshot_archive_size_floor_uses_the_data_size(full_bytes: int, expected: bool,
+                                                            snapshot_world: Dict[str, Any]) -> None:
+    assert archive(snapshot_world, ebs_snapshot(VolumeSize=500, FullSnapshotSizeInBytes=full_bytes)) is expected
+
+
+def test_ebs_snapshot_in_a_launch_template_is_skipped(snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['aws'].launch_template_versions = [
+        {'LaunchTemplateId': 'lt-1', 'LaunchTemplateData': {}},
+        {'LaunchTemplateId': 'lt-2', 'LaunchTemplateData': {'BlockDeviceMappings': [
+            {'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': 'snap-other'}},
+            {'DeviceName': '/dev/sdb', 'VirtualName': 'ephemeral0'}]}},
+    ]
+    assert archive(snapshot_world, ebs_snapshot()) is True
+    snapshot_world['aws'].launch_template_versions[1]['LaunchTemplateData']['BlockDeviceMappings'].append(
+        {'DeviceName': '/dev/sdg', 'Ebs': {'SnapshotId': 'snap-0abc'}})
+    assert archive(snapshot_world, ebs_snapshot()) is False
+
+
+def test_ebs_snapshot_archived_with_a_standard_sibling_is_not_reported(snapshot_world: Dict[str, Any]) -> None:
+    # sole-volume-snapshot counts one standard snapshot for the volume; the tier filter must drop the archived one
+    sibling = ebs_snapshot(SnapshotId='snap-std')
+    assert archive(snapshot_world, ebs_snapshot(StorageTier='archive'), [sibling]) is False
+
+
+def test_sole_volume_snapshot_never_matches_a_copy(fake_aws: FakeAws) -> None:
+    copy = ebs_snapshot(VolumeId='vol-ffffffff')
+    fake_aws.snapshots = [copy]
+    p = Policy(DOCS['leftsize-ebs-snapshot-archive-candidate'], Config.empty(region='eu-west-1'))
+    f = leftsize_aws.SoleVolumeSnapshotFilter({'type': 'sole-volume-snapshot'}, p.resource_manager)
+    assert f.process([copy]) == []
+    assert fake_aws.calls == []
+
+
+def test_ebs_snapshot_used_by_an_ami_is_skipped(snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['used'] = {'snap-0abc'}
+    assert archive(snapshot_world, ebs_snapshot()) is False
+
+
+def test_ebs_snapshot_of_a_deleted_volume_is_the_orphaned_rule(snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['volumes'] = []
+    assert archive(snapshot_world, ebs_snapshot()) is False
+
+
+@pytest.mark.parametrize('label, other, expected', [
+    ('a later incremental snapshot', {'SnapshotId': 'snap-later', 'StorageTier': 'standard', 'State': 'completed'}, False),
+    ('a snapshot being created now', {'SnapshotId': 'snap-new', 'StorageTier': 'standard', 'State': 'pending'}, False),
+    ('an older snapshot without tier field', {'SnapshotId': 'snap-old', 'State': 'completed'}, False),
+    ('an archived snapshot (full, shares no blocks)', {'SnapshotId': 'snap-arch', 'StorageTier': 'archive',
+                                                      'State': 'completed'}, True),
+])
+def test_ebs_snapshot_must_be_the_only_standard_snapshot(label: str, other: Dict[str, Any], expected: bool,
+                                                         snapshot_world: Dict[str, Any]) -> None:
+    assert archive(snapshot_world, ebs_snapshot(), [dict(other, VolumeId='vol-0abc')]) is expected, label
+
+
+@pytest.mark.parametrize('grants, expected', [
+    ([], True),
+    ([{'UserId': '210987654321'}], False),
+    ([{'Group': 'all'}], False),
+])
+def test_ebs_snapshot_shared_is_skipped(grants: List[Dict[str, str]], expected: bool,
+                                        snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['aws'].grants['snap-0abc'] = grants
+    assert archive(snapshot_world, ebs_snapshot()) is expected
+
+
+@pytest.mark.parametrize('failing', ['describe_snapshots', 'attribute', 'describe_launch_template_versions'])
+def test_ebs_snapshot_failed_reads_raise(failing: str, snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['aws'].fail = failing
+    with pytest.raises(RuntimeError):
+        archive(snapshot_world, ebs_snapshot())
+
+
+def test_snapshot_volume_listing_in_chunks() -> None:
+    aws = FakeAws()
+    leftsize_aws.standard_snapshot_counts(aws, [f'vol-{i}' for i in range(450)])
+    assert [len(p['Filters'][0]['Values']) for _, p in aws.calls] == [200, 200, 50]
+
+
+# Batch compute environments with minvCpus > 0
+
+def batch_ce(**resources: Any) -> Dict[str, Any]:
+    compute = dict({'type': 'EC2', 'minvCpus': 4, 'maxvCpus': 256, 'desiredvCpus': 4,
+                    'instanceTypes': ['optimal']}, **resources)
+    return {'computeEnvironmentName': 'nightly', 'type': 'MANAGED', 'state': 'ENABLED', 'status': 'VALID',
+            'computeEnvironmentArn': f'arn:aws:batch:eu-west-1:{B4_ACCOUNT}:compute-environment/nightly',
+            'computeResources': compute, 'tags': {}}
+
+
+@pytest.mark.parametrize('label, ce, expected', [
+    ('EC2, minvCpus 4', batch_ce(), True),
+    ('Spot, minvCpus 2', batch_ce(type='SPOT', minvCpus=2), True),
+    ('minvCpus 1 (boundary)', batch_ce(minvCpus=1), True),
+    ('minvCpus 0', batch_ce(minvCpus=0), False),
+    ('Fargate', batch_ce(type='FARGATE', minvCpus=None), False),
+    ('Fargate Spot', batch_ce(type='FARGATE_SPOT'), False),
+    ('disabled but keeping instances', dict(batch_ce(), state='DISABLED'), True),
+    ('unmanaged', dict(batch_ce(), type='UNMANAGED'), False),
+    ('invalid', dict(batch_ce(), status='INVALID'), False),
+    ('updating', dict(batch_ce(), status='UPDATING'), False),
+])
+def test_batch_compute_min_vcpus(label: str, ce: Dict[str, Any], expected: bool) -> None:
+    ce['computeResources'] = {k: v for k, v in ce['computeResources'].items() if v is not None}
+    assert run_b4('leftsize-batch-compute-min-vcpus', ce) is expected, label

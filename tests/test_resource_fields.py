@@ -602,3 +602,41 @@ class TestUnusedCapacityFields:
         assert fields['state'] == 'STOPPED'
         assert fields['rootVolumeSizeGib'] == 80 and fields['userVolumeSizeGib'] == 50
         assert fields['lastUserConnection'] == '2026-10-01T08:00:00+00:00'
+
+
+class TestConfigurationRuleFields:
+    """Template fields for the batch 4 rules (#38)."""
+
+    def test_aurora_cluster_fields(self):
+        r = {'Engine': 'aurora-postgresql', 'EngineVersion': '16.6', 'StorageType': 'aurora-iopt1',
+             'ServerlessV2ScalingConfiguration': {'MinCapacity': 0.5, 'MaxCapacity': 16.0},
+             'c7n:serverless-instances': 2}
+        assert extract_resource_fields(r, 'aws.rds-cluster') == {
+            'engine': 'aurora-postgresql', 'engineVersion': '16.6', 'minCapacity': 0.5, 'maxCapacity': 16.0,
+            'serverlessInstances': 2, 'storageType': 'aurora-iopt1'}
+
+    def test_sagemaker_notebook_fields(self):
+        r = {'InstanceType': 'ml.g4dn.xlarge', 'NotebookInstanceLifecycleConfigName': 'conda',
+             'DirectInternetAccess': 'Disabled', 'RoleArn': 'arn:aws:iam::123456789012:role/nb',
+             'VolumeSizeInGB': 50, 'PlatformIdentifier': 'notebook-al2-v3'}
+        assert extract_resource_fields(r, 'aws.sagemaker-notebook') == {
+            'instanceType': 'ml.g4dn.xlarge', 'lifecycleConfig': 'conda', 'directInternetAccess': 'Disabled',
+            'roleArn': 'arn:aws:iam::123456789012:role/nb', 'volumeSizeGb': 50,
+            'platformIdentifier': 'notebook-al2-v3'}
+
+    def test_ebs_snapshot_fields(self):
+        r = {'VolumeId': 'vol-1', 'VolumeSize': 200, 'StorageTier': 'standard',
+             'StartTime': '2026-08-01T00:00:00+00:00', 'FullSnapshotSizeInBytes': 120000000000,
+             'Description': 'before upgrade'}
+        assert extract_resource_fields(r, 'aws.ebs-snapshot') == {
+            'volumeId': 'vol-1', 'volumeSize': 200, 'storageTier': 'standard',
+            'startTime': '2026-08-01T00:00:00+00:00', 'fullSnapshotSizeBytes': 120000000000,
+            'description': 'before upgrade'}
+
+    def test_batch_compute_fields(self):
+        r = {'state': 'DISABLED', 'containerOrchestrationType': 'ECS',
+             'computeResources': {'type': 'SPOT', 'minvCpus': 4, 'maxvCpus': 64, 'desiredvCpus': 4,
+                                  'instanceTypes': ['c6i', 'm6i'], 'allocationStrategy': 'SPOT_PRICE_CAPACITY_OPTIMIZED'}}
+        assert extract_resource_fields(r, 'aws.batch-compute') == {
+            'allocationStrategy': 'SPOT_PRICE_CAPACITY_OPTIMIZED', 'orchestrationType': 'ECS', 'state': 'DISABLED',
+            'computeType': 'SPOT', 'minvCpus': 4, 'maxvCpus': 64, 'desiredvCpus': 4, 'instanceTypes': 'c6i, m6i'}
