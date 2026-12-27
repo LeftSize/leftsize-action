@@ -8,7 +8,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-from azure.core.exceptions import AzureError, HttpResponseError
+from azure.core.exceptions import AzureError, DecodeError, HttpResponseError
 from azure.core.rest import HttpRequest
 from c7n.filters import Filter
 from c7n.utils import type_schema
@@ -217,8 +217,11 @@ class MachineLearningCompute(ChildArmResourceManager):
 
     Lists each workspace's computes (`Microsoft.MachineLearningServices/workspaces/computes/read`,
     part of Reader). A workspace whose computes can't be listed is skipped with a warning;
-    if none can be listed, the error is raised, so a missing permission shows up as a
-    failed rule instead of zero findings.
+    if none can be listed, the error is raised (in `augment`, before Custodian caches the
+    result, so every rule on this resource fails instead of zero findings from the cache).
+
+    Foundry project workspaces (kind `Project`) are skipped: their compute lives in and is
+    reported on the hub, so listing projects too could report one compute several times.
 
     :example:
 
@@ -249,12 +252,26 @@ class MachineLearningCompute(ChildArmResourceManager):
     def resources(self, query: Any = None, augment: bool = True) -> List[Dict[str, Any]]:
         self._list_attempts, self._list_errors = 0, []
         found = super().resources(query, augment)
+        self._raise_if_all_failed()  # augment=False skips augment(); a cache hit lists nothing
+        return found
+
+    def augment(self, resources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # Runs after listing and before the cache save: raising here keeps a failed
+        # listing out of the scan-wide cache, which the second ML rule would read as "none"
+        self._raise_if_all_failed()
+        unique: Dict[str, Dict[str, Any]] = {}
+        for compute in super().augment(resources):
+            unique.setdefault(str(compute.get('id') or '').lower() or str(id(compute)), compute)
+        return list(unique.values())
+
+    def _raise_if_all_failed(self) -> None:
         if self._list_attempts and len(self._list_errors) == self._list_attempts:
             raise self._list_errors[0]
-        return found
 
     def enumerate_resources(self, parent_resource: Dict[str, Any], type_info: Any,
                             vault_url: Optional[str] = None, **params: Any) -> List[Dict[str, Any]]:
+        if str(parent_resource.get('kind') or '').lower() == 'project':
+            return []
         self._list_attempts += 1
         try:
             computes = list_computes(self.get_client(), parent_resource['id'])
@@ -281,8 +298,14 @@ def list_computes(client: Any, workspace_id: str) -> List[Dict[str, Any]]:
     while url:
         response = client._client.send_request(HttpRequest('GET', url))
         response.raise_for_status()
-        body = response.json()
-        computes.extend(body.get('value') or [])
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise DecodeError(message=f'Unreadable compute list: {error}') from error
+        # A page without a `value` list is an unreadable answer, not "no computes"
+        if not isinstance(body, dict) or not isinstance(body.get('value'), list):
+            raise DecodeError(message='Compute list without a value array')
+        computes.extend(body['value'])
         url = body.get('nextLink')
     return computes
 

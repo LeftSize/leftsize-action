@@ -155,6 +155,18 @@ def test_idle_shutdown_minutes(value: Any, minutes: Optional[float]) -> None:
 
 # ---------- listing ----------
 
+class Raw:
+    """A page whose body isn't a normal compute list (json() returns `body` or raises it)."""
+
+    def __init__(self, body: Any) -> None:
+        self.body = body
+
+    def json(self) -> Any:
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
 class FakeMlClient:
     """Answers GET {workspace}/computes like the ARM pipeline: pages per workspace, or an error."""
 
@@ -169,7 +181,12 @@ class FakeMlClient:
             if isinstance(pages, Exception):
                 raise pages
             index = int(request.url.split('page=')[1]) if 'page=' in request.url else 0
-            body: Dict[str, Any] = {'value': pages[index]}
+            page = pages[index]
+            if isinstance(page, Exception):
+                raise page
+            if isinstance(page, Raw):  # a malformed answer: returned (or raised by json()) as is
+                return SimpleNamespace(raise_for_status=lambda: None, json=page.json)
+            body: Dict[str, Any] = {'value': page}
             if index + 1 < len(pages):
                 body['nextLink'] = f'https://management.azure.com{WS}/{name}/computes?page={index + 1}'
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
@@ -177,14 +194,15 @@ class FakeMlClient:
         self._client = SimpleNamespace(_base_url='https://management.azure.com/', send_request=send_request)
 
 
-def run_listing(name: str, workspaces: Dict[str, Any]) -> List[Dict[str, Any]]:
-    m = manager(name)
+def run_listing(name: str, workspaces: Dict[str, Any], kinds: Optional[Dict[str, str]] = None,
+                config: Optional[Config] = None, augment: bool = True) -> List[Dict[str, Any]]:
+    m = Policy(DOCS[name], config or Config.empty(region='westeurope')).resource_manager
     client = FakeMlClient(workspaces)
-    parents = [{'id': f'{WS}/{ws}', 'name': ws} for ws in workspaces]
+    parents = [{'id': f'{WS}/{ws}', 'name': ws, 'kind': (kinds or {}).get(ws, 'Default')} for ws in workspaces]
     m.get_client = lambda *a, **k: client
     m.parent_manager = SimpleNamespace(resources=lambda: parents,
                                        resource_type=SimpleNamespace(id='id'))
-    return m.resources()
+    return m.resources(augment=augment)
 
 
 def test_lists_every_workspace_with_the_ga_api_version_and_follows_next_links() -> None:
@@ -219,6 +237,71 @@ def test_raises_when_no_workspace_can_be_listed() -> None:
     with pytest.raises(HttpResponseError):
         run_listing(CLUSTER_RULE, {'a': HttpResponseError(message='Forbidden'),
                                    'b': ServiceRequestError('connection reset')})
+
+
+def test_every_rule_fails_when_no_workspace_can_be_listed_even_with_a_shared_cache(tmp_path: Path) -> None:
+    # Both ML rules run in one scan with one Custodian cache: the failed listing must not
+    # be cached as "no computes" for the second rule
+    from azure.core.exceptions import HttpResponseError
+    config = Config.empty(region='westeurope', cache=str(tmp_path / 'cache.db'), cache_period=60)
+    for rule in (CLUSTER_RULE, INSTANCE_RULE):
+        with pytest.raises(HttpResponseError):
+            run_listing(rule, {'a': HttpResponseError(message='Forbidden')}, config=config)
+
+
+def test_raises_without_augment_too() -> None:
+    from azure.core.exceptions import HttpResponseError
+    with pytest.raises(HttpResponseError):
+        run_listing(CLUSTER_RULE, {'a': HttpResponseError(message='Forbidden')}, augment=False)
+
+
+def test_a_partial_failure_is_cached_for_the_second_rule_with_the_readable_computes(tmp_path: Path) -> None:
+    from azure.core.exceptions import HttpResponseError
+    config = Config.empty(region='westeurope', cache=str(tmp_path / 'cache.db'), cache_period=60)
+    workspaces = {'denied': HttpResponseError(message='Forbidden'), 'ok': [[cluster(1), instance()]]}
+    assert [c['name'] for c in run_listing(CLUSTER_RULE, workspaces, config=config)] == ['cpu-cluster']
+    assert [c['name'] for c in run_listing(INSTANCE_RULE, workspaces, config=config)] == ['alice-ci']
+
+
+def test_a_failure_on_a_later_page_drops_the_whole_workspace(caplog: Any) -> None:
+    from azure.core.exceptions import ServiceRequestError
+    with caplog.at_level(logging.WARNING, logger='custodian.leftsize.azure'):
+        found = run_listing(CLUSTER_RULE, {'paged': [[cluster(1, name='page1')], ServiceRequestError('reset')],
+                                           'ok': [[cluster(2, name='b')]]})
+    assert [c['name'] for c in found] == ['b']  # not page 1 alone, as if that were everything
+    assert 'Could not list the computes' in caplog.text
+
+
+@pytest.mark.parametrize('body', [{}, {'value': None}, {'value': 'x'}, [], 'text', ValueError('not json')])
+def test_an_unreadable_compute_list_is_a_failed_workspace_not_an_empty_one(body: Any, caplog: Any) -> None:
+    with caplog.at_level(logging.WARNING, logger='custodian.leftsize.azure'):
+        found = run_listing(CLUSTER_RULE, {'odd': [Raw(body)], 'ok': [[cluster(2, name='b')]]})
+    assert [c['name'] for c in found] == ['b']
+    assert 'Could not list the computes of' in caplog.text and '/odd' in caplog.text
+    from azure.core.exceptions import DecodeError
+    with pytest.raises(DecodeError):
+        run_listing(CLUSTER_RULE, {'odd': [Raw(body)]})
+
+
+def test_foundry_projects_are_skipped_because_their_compute_is_reported_on_the_hub() -> None:
+    hub_ci = instance()
+    hub_ci['id'] = f'{WS}/hub/computes/alice-ci'
+    project_ci = instance()
+    project_ci['id'] = f'{WS}/project/computes/alice-ci'
+    client_workspaces = {'hub': [[hub_ci]], 'project': [[project_ci]]}
+    found = run_listing(INSTANCE_RULE, client_workspaces, kinds={'hub': 'Hub', 'project': 'project'})
+    assert [c['id'].split('/workspaces/')[1] for c in found] == ['hub/computes/alice-ci']
+
+
+def test_only_projects_is_not_an_error() -> None:
+    assert run_listing(INSTANCE_RULE, {'p': [[instance()]]}, kinds={'p': 'Project'}) == []
+
+
+def test_the_same_compute_listed_twice_is_one_finding() -> None:
+    a = cluster(1, name='a')
+    same = dict(a, id=a['id'].upper())
+    found = run_listing(CLUSTER_RULE, {'ws1': [[a, same]]})
+    assert len(found) == 1
 
 
 def test_no_workspaces_is_not_an_error() -> None:
