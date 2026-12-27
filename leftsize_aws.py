@@ -38,6 +38,7 @@ import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
+from botocore.exceptions import ClientError
 from c7n.filters import Filter
 from c7n.filters.metrics import MetricsFilter
 from c7n.manager import resources
@@ -432,8 +433,9 @@ def has_idle_auto_stop(lifecycle_config: Dict[str, Any]) -> bool:
 
 @NotebookInstance.filter_registry.register('idle-auto-stop-missing')
 class IdleAutoStopMissingFilter(Filter):
-    """Notebook instances without an idle auto-stop: no lifecycle configuration, or one
-    whose OnStart script has none (see has_idle_auto_stop). Each configuration is read once.
+    """Notebook instances without an idle auto-stop: no lifecycle configuration, one that no
+    longer exists, or one whose OnStart script has none (see has_idle_auto_stop). Each
+    configuration is read once.
     Sets `c7n:lifecycle-config` to the configuration name, or None.
 
     :example:
@@ -460,8 +462,16 @@ class IdleAutoStopMissingFilter(Filter):
                 continue
             if name not in auto_stop:
                 client = client or local_session(self.manager.session_factory).client('sagemaker')
-                config = client.describe_notebook_instance_lifecycle_config(
-                    NotebookInstanceLifecycleConfigName=name)
+                try:
+                    config = client.describe_notebook_instance_lifecycle_config(
+                        NotebookInstanceLifecycleConfigName=name)
+                except ClientError as e:
+                    # A configuration deleted after it was attached: SageMaker answers a
+                    # ValidationException ("Unable to describe ..."). Such a notebook has no
+                    # idle auto-stop; any other error raises (the rule fails for the Region).
+                    if e.response.get('Error', {}).get('Code') != 'ValidationException':
+                        raise
+                    config = {}
                 auto_stop[name] = has_idle_auto_stop(config)
             if not auto_stop[name]:
                 matched.append(resource)
@@ -550,3 +560,45 @@ class SnapshotNotSharedFilter(Filter):
             if not grants:
                 matched.append(resource)
         return matched
+
+
+def launch_template_snapshot_ids(client: Any) -> set:
+    """Snapshot IDs in the block device mappings of the default and latest version of every
+    launch template in the Region (one paginated DescribeLaunchTemplateVersions call: without
+    a template ID, Versions $Latest/$Default cover all templates)."""
+    ids = set()
+    for page in client.get_paginator('describe_launch_template_versions').paginate(
+            Versions=['$Latest', '$Default']):
+        for version in page.get('LaunchTemplateVersions', []):
+            for mapping in (version.get('LaunchTemplateData') or {}).get('BlockDeviceMappings') or []:
+                snapshot = (mapping.get('Ebs') or {}).get('SnapshotId')
+                if snapshot:
+                    ids.add(snapshot)
+    return ids
+
+
+@Snapshot.filter_registry.register('not-in-launch-template')
+class NotInLaunchTemplateFilter(Filter):
+    """Snapshots no launch template refers to (default and latest version of every template).
+
+    c7n's `unused` filter only reads launch templates an Auto Scaling group uses; templates
+    used by EC2 Fleet, Spot Fleet, Batch or run-instances are missed. An archived snapshot
+    can't be used in a block device mapping, so launches from such a template would fail.
+    Older pinned versions are not read. A failed call raises.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: not-in-launch-template
+    """
+
+    schema = type_schema('not-in-launch-template')
+    permissions = ('ec2:DescribeLaunchTemplateVersions',)
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        if not resources:
+            return []
+        used = launch_template_snapshot_ids(local_session(self.manager.session_factory).client('ec2'))
+        return [r for r in resources if r['SnapshotId'] not in used]

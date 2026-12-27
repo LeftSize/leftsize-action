@@ -1813,9 +1813,10 @@ policies:
   - name: leftsize-ebs-snapshot-archive-candidate
     description: |
       Find standard-tier EBS snapshots older than 90 days that are the only snapshot of a
-      volume that still exists, at least 50 GiB, owned by this account and not used by an
-      AMI, launch template or launch configuration, not managed by AWS Backup or Data
-      Lifecycle Manager, and not shared with other accounts.
+      volume that still exists, hold at least 50 GB of data, are owned by this account and
+      not used by an AMI, a launch template (default or latest version) or an Auto Scaling
+      launch configuration, not managed by AWS Backup or Data Lifecycle Manager, not shared
+      with other accounts and not a temporarily restored archive.
 
       Archiving converts a snapshot to a full snapshot at $0.0125 per GB-month instead of
       $0.05 (us-east-1). For the only snapshot of a volume the full size equals its
@@ -1844,14 +1845,32 @@ policies:
         value_type: age
         op: greater-than
         value: 90
-      # Noise floor: archiving saves $0.0375 per GB-month, under $1.88/month below 50 GiB
+      # A temporarily restored archived snapshot shows StorageTier standard plus
+      # RestoreExpiryTime; AWS archives it again by itself
       - type: value
-        key: VolumeSize
-        op: gte
-        value: 50
+        key: RestoreExpiryTime
+        value: absent
+      # Noise floor on the billed data: archiving saves $0.0375 per GB-month (decimal GB, as
+      # EBS bills snapshot storage), under $1.88/month below 50 GB. For the only snapshot of
+      # a volume FullSnapshotSizeInBytes is its standard-tier size; the volume size (GiB) is
+      # the fallback when DescribeSnapshots doesn't return it
+      - or:
+          - type: value
+            key: FullSnapshotSizeInBytes
+            op: gte
+            value: 50000000000
+          - and:
+              - type: value
+                key: FullSnapshotSizeInBytes
+                value: absent
+              - type: value
+                key: VolumeSize
+                op: gte
+                value: 50
+      # c7n lists only this account's snapshots (OwnerIds self)
       - type: value
         key: OwnerId
-        value: '{account_id}'
+        value: present
       # AWS Backup moves its own snapshots to cold storage; DLM has its own archive rules
       - not:
           - type: value
@@ -1864,9 +1883,12 @@ policies:
       - type: value
         key: 'tag:aws:dlm:lifecycle-policy-id'
         value: absent
-      # AMI snapshots can only be archived once every AMI using them is disabled
+      # AMI snapshots can only be archived once every AMI using them is disabled. `unused`
+      # covers AMIs and launch templates/configurations of Auto Scaling groups ...
       - type: unused
         value: true
+      # ... and this covers every launch template (default and latest version)
+      - type: not-in-launch-template
       # The source volume still exists (snapshots of deleted volumes: orphaned rule)
       - type: volume
         key: VolumeId

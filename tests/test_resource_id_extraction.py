@@ -284,7 +284,7 @@ class TestUnusedCapacityResources:
 
 
 class TestConfigurationRuleResources:
-    """Batch 4 (#38): every resource type gets a real ARN with its account, never aws:/unknown."""
+    """Batch 4 (#38): every resource type gets a real ARN (with its account where the ARN format has one), never aws:/unknown."""
 
     CFG = {'cloud_provider': 'aws', 'targets': {'aws': {'regions': ['eu-west-1']}}}
 

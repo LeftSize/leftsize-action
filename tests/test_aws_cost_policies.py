@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 import yaml
+from botocore.exceptions import ClientError
 
 from c7n.config import Config
 from c7n.manager import resources as registry
@@ -551,6 +552,7 @@ class FakeAws:
         self.lifecycle_configs: Dict[str, Dict[str, Any]] = {}
         self.snapshots: List[Dict[str, Any]] = []
         self.grants: Dict[str, List[Dict[str, str]]] = {}
+        self.launch_template_versions: List[Dict[str, Any]] = []
         self.calls: List[Any] = []
         self.fail: Optional[str] = None
 
@@ -566,6 +568,10 @@ class FakeAws:
         self.calls.append((self.paginator, params))
         if self.fail == self.paginator:
             raise RuntimeError('AccessDenied')
+        if self.paginator == 'describe_launch_template_versions':
+            assert params == {'Versions': ['$Latest', '$Default']}
+            yield {'LaunchTemplateVersions': self.launch_template_versions}
+            return
         values = params['Filters'][0]['Values']
         if self.paginator == 'describe_db_instances':
             assert params['Filters'][0]['Name'] == 'db-cluster-id'
@@ -579,7 +585,12 @@ class FakeAws:
         self.calls.append(('describe_notebook_instance_lifecycle_config', params))
         if self.fail == 'lifecycle':
             raise RuntimeError('AccessDenied')
-        return self.lifecycle_configs[params['NotebookInstanceLifecycleConfigName']]
+        name = params['NotebookInstanceLifecycleConfigName']
+        if name not in self.lifecycle_configs:
+            raise ClientError({'Error': {'Code': 'ValidationException',
+                                         'Message': f'Unable to describe Notebook Instance Lifecycle Config {name}'}},
+                              'DescribeNotebookInstanceLifecycleConfig')
+        return self.lifecycle_configs[name]
 
     def describe_snapshot_attribute(self, **params: Any) -> Dict[str, Any]:
         self.calls.append(('describe_snapshot_attribute', params))
@@ -989,6 +1000,18 @@ def test_sagemaker_reads_each_lifecycle_config_once(fake_aws: FakeAws) -> None:
     assert matched[-1]['c7n:lifecycle-config'] is None and matched[0]['c7n:lifecycle-config'] == 'conda'
 
 
+def test_sagemaker_deleted_lifecycle_config_counts_as_none(fake_aws: FakeAws) -> None:
+    assert run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(NotebookInstanceLifecycleConfigName='gone')) is True
+
+
+def test_sagemaker_other_client_error_raises(fake_aws: FakeAws, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(**params: Any) -> Dict[str, Any]:
+        raise ClientError({'Error': {'Code': 'AccessDeniedException', 'Message': 'no'}}, 'DescribeNotebookInstanceLifecycleConfig')
+    monkeypatch.setattr(fake_aws, 'describe_notebook_instance_lifecycle_config', denied)
+    with pytest.raises(ClientError):
+        run_b4('leftsize-sagemaker-notebook-no-auto-stop', notebook(NotebookInstanceLifecycleConfigName='conda'))
+
+
 def test_sagemaker_failed_config_read_raises(fake_aws: FakeAws) -> None:
     fake_aws.fail = 'lifecycle'
     with pytest.raises(RuntimeError):
@@ -1026,7 +1049,8 @@ def archive(world: Dict[str, Any], snap: Dict[str, Any], others: Optional[List[D
     ('already archived', {'StorageTier': 'archive'}, False),
     ('pending', {'State': 'pending'}, False),
     ('error', {'State': 'error'}, False),
-    ('shared with us, owned by another account', {'OwnerId': '999999999999'}, False),
+    ('no OwnerId (c7n lists only own snapshots)', {'OwnerId': None}, False),
+    ('temporarily restored archive', {'RestoreExpiryTime': '2027-01-03T00:00:00+00:00'}, False),
     ('copy (placeholder volume)', {'VolumeId': 'vol-ffffffff'}, False),
     ('AWS Backup (description)', {'Description': 'This snapshot is created by the AWS Backup service for vol-0abc'}, False),
     ('AWS Backup (tag)', {'Tags': [{'Key': 'aws:backup:source-resource', 'Value': 'arn:aws:ec2:...'}]}, False),
@@ -1048,8 +1072,47 @@ def test_ebs_snapshot_archive_age_boundary(age: timedelta, expected: bool, snaps
 
 
 @pytest.mark.parametrize('size, expected', [(49, False), (50, True)])
-def test_ebs_snapshot_archive_size_floor(size: int, expected: bool, snapshot_world: Dict[str, Any]) -> None:
+def test_ebs_snapshot_archive_size_floor_falls_back_to_volume_size(size: int, expected: bool,
+                                                                  snapshot_world: Dict[str, Any]) -> None:
     assert archive(snapshot_world, ebs_snapshot(VolumeSize=size)) is expected
+
+
+@pytest.mark.parametrize('full_bytes, expected', [
+    (49_999_999_999, False),
+    (50_000_000_000, True),  # 50 GB, decimal as EBS bills snapshot storage
+    (3_000_000_000, False),  # a big volume holding little data
+])
+def test_ebs_snapshot_archive_size_floor_uses_the_data_size(full_bytes: int, expected: bool,
+                                                            snapshot_world: Dict[str, Any]) -> None:
+    assert archive(snapshot_world, ebs_snapshot(VolumeSize=500, FullSnapshotSizeInBytes=full_bytes)) is expected
+
+
+def test_ebs_snapshot_in_a_launch_template_is_skipped(snapshot_world: Dict[str, Any]) -> None:
+    snapshot_world['aws'].launch_template_versions = [
+        {'LaunchTemplateId': 'lt-1', 'LaunchTemplateData': {}},
+        {'LaunchTemplateId': 'lt-2', 'LaunchTemplateData': {'BlockDeviceMappings': [
+            {'DeviceName': '/dev/sdf', 'Ebs': {'SnapshotId': 'snap-other'}},
+            {'DeviceName': '/dev/sdb', 'VirtualName': 'ephemeral0'}]}},
+    ]
+    assert archive(snapshot_world, ebs_snapshot()) is True
+    snapshot_world['aws'].launch_template_versions[1]['LaunchTemplateData']['BlockDeviceMappings'].append(
+        {'DeviceName': '/dev/sdg', 'Ebs': {'SnapshotId': 'snap-0abc'}})
+    assert archive(snapshot_world, ebs_snapshot()) is False
+
+
+def test_ebs_snapshot_archived_with_a_standard_sibling_is_not_reported(snapshot_world: Dict[str, Any]) -> None:
+    # sole-volume-snapshot counts one standard snapshot for the volume; the tier filter must drop the archived one
+    sibling = ebs_snapshot(SnapshotId='snap-std')
+    assert archive(snapshot_world, ebs_snapshot(StorageTier='archive'), [sibling]) is False
+
+
+def test_sole_volume_snapshot_never_matches_a_copy(fake_aws: FakeAws) -> None:
+    copy = ebs_snapshot(VolumeId='vol-ffffffff')
+    fake_aws.snapshots = [copy]
+    p = Policy(DOCS['leftsize-ebs-snapshot-archive-candidate'], Config.empty(region='eu-west-1'))
+    f = leftsize_aws.SoleVolumeSnapshotFilter({'type': 'sole-volume-snapshot'}, p.resource_manager)
+    assert f.process([copy]) == []
+    assert fake_aws.calls == []
 
 
 def test_ebs_snapshot_used_by_an_ami_is_skipped(snapshot_world: Dict[str, Any]) -> None:
@@ -1085,7 +1148,7 @@ def test_ebs_snapshot_shared_is_skipped(grants: List[Dict[str, str]], expected: 
     assert archive(snapshot_world, ebs_snapshot()) is expected
 
 
-@pytest.mark.parametrize('failing', ['describe_snapshots', 'attribute'])
+@pytest.mark.parametrize('failing', ['describe_snapshots', 'attribute', 'describe_launch_template_versions'])
 def test_ebs_snapshot_failed_reads_raise(failing: str, snapshot_world: Dict[str, Any]) -> None:
     snapshot_world['aws'].fail = failing
     with pytest.raises(RuntimeError):
