@@ -1304,12 +1304,13 @@ def execute_single_policy_file(policies_file: str, config: Dict[str, Any]) -> Op
             else:
                 logger.info("Custodian execution completed")
             # The Cloudflare provider's own notes (e.g. an empty list that may mean a missing
-            # token permission) and LeftSize's Azure filter warnings (e.g. one Application
-            # Insights component whose API keys couldn't be read) are always shown; they
+            # token permission) and LeftSize's Azure and AWS filter warnings (e.g. one Application
+            # Insights component whose API keys couldn't be read, a firewall endpoint not found)
+            # are always shown; they
             # explain a scan without findings or an incomplete one.
             for source, level, line in sorted(set(re.findall(
-                    r'custodian\.(cloudflare|leftsize\.azure):(INFO|WARNING) (.+)', result.stderr or ''))):
-                label = 'Cloudflare' if source == 'cloudflare' else 'Azure'
+                    r'custodian\.(cloudflare|leftsize\.azure|leftsize\.aws):(INFO|WARNING) (.+)', result.stderr or ''))):
+                label = {'cloudflare': 'Cloudflare', 'leftsize.azure': 'Azure'}.get(source, 'AWS')
                 logger.info(label, note=line.strip())
                 if level == 'WARNING':
                     # e.g. one account or component skipped: the scan is incomplete
@@ -1349,7 +1350,7 @@ DEGRADED_WARNING = re.compile(
     r'Forbidden|Throttl|TooManyRequests|Child enumeration failed|timed? ?out', re.I)
 # LeftSize's own filters and provider warn whenever they skip something (e.g. one Application
 # Insights component whose API keys couldn't be listed)
-OWN_WARNING = re.compile(r'custodian\.(?:leftsize\.azure|cloudflare):WARNING ')
+OWN_WARNING = re.compile(r'custodian\.(?:leftsize\.azure|leftsize\.aws|cloudflare):WARNING ')
 
 
 def degraded_warning(stderr: Optional[str]) -> bool:

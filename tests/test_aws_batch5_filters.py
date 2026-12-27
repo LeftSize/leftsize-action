@@ -163,6 +163,14 @@ def test_endpoint_with_invocations_in_any_series_is_kept(session: FakeSession, s
         assert call['EndTime'] - call['StartTime'] == timedelta(days=14)
 
 
+@pytest.mark.parametrize('sums', [None, 0.0, [0.0, 0.0]])
+def test_endpoint_listed_series_without_requests_is_idle(session: FakeSession, sums: Any) -> None:
+    """Only an old datapoint (listed series, nothing inside the window) or zero-valued
+    datapoints: the endpoint is idle. A listed series alone is not traffic."""
+    sm(session, [{'dims': [{'Name': 'VariantName', 'Value': 'AllTraffic'}], 'sums': sums}])
+    assert len(run('leftsize-idle-sagemaker-endpoint', endpoint())) == 1
+
+
 def test_endpoint_series_total_growing_and_shrinking(session: FakeSession) -> None:
     """The window's Sum counts, not the latest datapoint: traffic that stopped (shrinking)
     or only started (growing) inside the window keeps the endpoint."""
@@ -293,6 +301,13 @@ def test_firewall_with_packets_in_any_series_is_kept(session: FakeSession, serie
     cw = nf(session, series)
     assert run('leftsize-idle-network-firewall', firewall()) == []
     assert all(c['Period'] == 14 * 86400 and c['Statistics'] == ['Sum'] for c in cw.calls)
+
+
+@pytest.mark.parametrize('sums', [None, 0.0, [0.0, 0.0]])
+def test_firewall_listed_series_without_packets_is_idle(session: FakeSession, sums: Any) -> None:
+    nf(session, [{'dims': az('eu-west-1a'), 'sums': sums}, {'dims': az('eu-west-1b', 'Stateless'), 'sums': None}])
+    [matched] = run('leftsize-idle-network-firewall', firewall())
+    assert matched['c7n:firewall-traffic']['sum'] == 0.0
 
 
 @pytest.mark.parametrize('created, expected', [
@@ -565,3 +580,24 @@ def test_template_fields() -> None:
         'ownerId': '123456789012', 'throughputMode': 'elastic', 'performanceMode': 'generalPurpose',
         'standardBytes': 500 * GIB, 'sizeBytes': 600 * GIB, 'primaryStorageTransition': 'AFTER_1_ACCESS',
         'standardGiB': 500.0}
+
+
+def test_aws_filter_warning_is_a_scan_problem(tmp_path: Path) -> None:
+    """A firewall skipped because its endpoint wasn't found (leftsize_aws.py) is shown and
+    recorded as a scan problem, and marks the run degraded, like the Azure filter warnings."""
+    import subprocess
+    from unittest import mock
+
+    policy_file = tmp_path / 'p.yml'
+    policy_file.write_text('policies: []\n')
+    config: Dict[str, Any] = {'cloud_provider': 'aws'}
+    stderr = ('2026-12-27 05:00:00,1: custodian.leftsize.aws:WARNING firewall egress-fw: endpoint not found '
+              '(InvalidVpcEndpointId.NotFound), skipped\n')
+    completed = subprocess.CompletedProcess([], 0, stdout='', stderr=stderr)
+    with mock.patch.object(runner.subprocess, 'run', return_value=completed), \
+         mock.patch.object(runner, 'parse_custodian_output', return_value=[{'ruleId': 'leftsize-ok'}]):
+        findings = runner.execute_single_policy_file(str(policy_file), config)
+    assert findings == [{'ruleId': 'leftsize-ok'}]
+    assert config['scan_problems'] == [
+        'AWS: firewall egress-fw: endpoint not found (InvalidVpcEndpointId.NotFound), skipped']
+    assert runner.degraded_warning(stderr) is True
