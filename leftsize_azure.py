@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from azure.core.exceptions import AzureError, DecodeError, HttpResponseError
 from azure.core.rest import HttpRequest
+from azure.mgmt.machinelearningservices.models import Workspace as WorkspaceModel
 from c7n.filters import Filter
 from c7n.utils import type_schema
 from c7n_azure.provider import resources
@@ -251,9 +252,9 @@ class MachineLearningCompute(ChildArmResourceManager):
 
     def resources(self, query: Any = None, augment: bool = True) -> List[Dict[str, Any]]:
         self._list_attempts, self._list_errors = 0, []
-        found = super().resources(query, augment)
-        self._raise_if_all_failed()  # augment=False skips augment(); a cache hit lists nothing
-        return found
+        # Always augment: the all-failed check in augment() must run before the cache save
+        # (the cache key ignores `augment`, so an unaugmented empty list would be reused)
+        return super().resources(query, True)
 
     def augment(self, resources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # Runs after listing and before the cache save: raising here keeps a failed
@@ -271,6 +272,7 @@ class MachineLearningCompute(ChildArmResourceManager):
     def enumerate_resources(self, parent_resource: Dict[str, Any], type_info: Any,
                             vault_url: Optional[str] = None, **params: Any) -> List[Dict[str, Any]]:
         if str(parent_resource.get('kind') or '').lower() == 'project':
+            log.info('Skipped Foundry project %s: its compute is listed on its hub', parent_resource.get('id'))
             return []
         self._list_attempts += 1
         try:
@@ -284,6 +286,11 @@ class MachineLearningCompute(ChildArmResourceManager):
             compute[WORKSPACE_NAME] = parent_resource.get('name')
         return computes
 
+
+# The installed SDK's Workspace model (API 2023-04-01) has no `kind`, so the parent
+# workspaces would lose it when Custodian serializes them; keep unknown fields so
+# enumerate_resources can tell Foundry projects (kind `Project`) from hubs
+WorkspaceModel.enable_additional_properties_sending()
 
 # Custodian checks this static map before its registry, so policies with
 # `resource: azure.machine-learning-compute` validate (as in leftsize_aws)

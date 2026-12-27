@@ -198,7 +198,11 @@ def run_listing(name: str, workspaces: Dict[str, Any], kinds: Optional[Dict[str,
                 config: Optional[Config] = None, augment: bool = True) -> List[Dict[str, Any]]:
     m = Policy(DOCS[name], config or Config.empty(region='westeurope')).resource_manager
     client = FakeMlClient(workspaces)
-    parents = [{'id': f'{WS}/{ws}', 'name': ws, 'kind': (kinds or {}).get(ws, 'Default')} for ws in workspaces]
+    # Parents as Custodian's workspace listing yields them: the SDK model, serialized
+    from azure.mgmt.machinelearningservices.models import Workspace
+    parents = [Workspace.deserialize({'id': f'{WS}/{ws}', 'name': ws, 'location': 'westeurope',
+                                      'kind': (kinds or {}).get(ws, 'Default')}).serialize(True)
+               for ws in workspaces]
     m.get_client = lambda *a, **k: client
     m.parent_manager = SimpleNamespace(resources=lambda: parents,
                                        resource_type=SimpleNamespace(id='id'))
@@ -249,10 +253,13 @@ def test_every_rule_fails_when_no_workspace_can_be_listed_even_with_a_shared_cac
             run_listing(rule, {'a': HttpResponseError(message='Forbidden')}, config=config)
 
 
-def test_raises_without_augment_too() -> None:
+def test_raises_without_augment_too_and_caches_nothing(tmp_path: Path) -> None:
     from azure.core.exceptions import HttpResponseError
+    config = Config.empty(region='westeurope', cache=str(tmp_path / 'cache.db'), cache_period=60)
     with pytest.raises(HttpResponseError):
-        run_listing(CLUSTER_RULE, {'a': HttpResponseError(message='Forbidden')}, augment=False)
+        run_listing(CLUSTER_RULE, {'a': HttpResponseError(message='Forbidden')}, config=config, augment=False)
+    with pytest.raises(HttpResponseError):
+        run_listing(INSTANCE_RULE, {'a': HttpResponseError(message='Forbidden')}, config=config)
 
 
 def test_a_partial_failure_is_cached_for_the_second_rule_with_the_readable_computes(tmp_path: Path) -> None:
@@ -291,6 +298,11 @@ def test_foundry_projects_are_skipped_because_their_compute_is_reported_on_the_h
     client_workspaces = {'hub': [[hub_ci]], 'project': [[project_ci]]}
     found = run_listing(INSTANCE_RULE, client_workspaces, kinds={'hub': 'Hub', 'project': 'project'})
     assert [c['id'].split('/workspaces/')[1] for c in found] == ['hub/computes/alice-ci']
+
+
+def test_the_workspace_kind_survives_custodian_serializing_the_parent() -> None:
+    from azure.mgmt.machinelearningservices.models import Workspace
+    assert Workspace.deserialize({'id': '/w', 'name': 'p', 'kind': 'Project'}).serialize(True)['kind'] == 'Project'
 
 
 def test_only_projects_is_not_an_error() -> None:
