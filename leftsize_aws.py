@@ -13,6 +13,10 @@ that wrapper, see `custodian_command` in run.py).
   over the last N days across all of their CloudWatch series. Regional NAT gateways
   publish per Availability Zone ([NatGatewayId, AvailabilityZone]), so the stock
   `metrics` filter (dimension [NatGatewayId] only) finds no data for them.
+- `metrics` filter on `aws.ec2-capacity-reservation`: c7n has none. Capacity Reservations
+  publish to AWS/EC2CapacityReservations every 5 minutes with dimension
+  CapacityReservationId (UsedInstanceCount, AvailableInstanceCount, TotalInstanceCount,
+  InstanceUtilization); the policy names the namespace.
 """
 
 import datetime
@@ -21,8 +25,10 @@ import re
 from typing import Any, Dict, Iterable, List, Optional
 
 from c7n.filters import Filter
+from c7n.filters.metrics import MetricsFilter
 from c7n.manager import resources
 from c7n.query import DescribeSource, QueryResourceManager, TypeInfo
+from c7n.resources.ec2 import CapacityReservation
 from c7n.resources.resource_map import ResourceMap
 from c7n.resources.vpc import NATGateway
 from c7n.utils import local_session, type_schema
@@ -282,3 +288,14 @@ class NatGatewayNoTrafficFilter(Filter):
             if total == 0:
                 matched.append(resource)
         return matched
+
+
+@CapacityReservation.filter_registry.register('metrics')
+class CapacityReservationMetrics(MetricsFilter):
+    """The stock `metrics` filter for Capacity Reservations (dimension CapacityReservationId).
+
+    Set `namespace: AWS/EC2CapacityReservations` in the policy: without it c7n would query AWS/EC2.
+    """
+
+    def get_dimensions(self, resource: Dict[str, Any]) -> List[Dict[str, str]]:
+        return [{'Name': 'CapacityReservationId', 'Value': resource['CapacityReservationId']}]

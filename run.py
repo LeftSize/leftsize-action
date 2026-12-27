@@ -1574,7 +1574,9 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
     # Fall back to the AWS resource identifier fields when no tag Name present
     if not name:
         name = (
-            resource.get('VpcId')
+            # before VpcId: a Redshift cluster carries a VpcId, and clusters in one VPC need different names
+            resource.get('ClusterIdentifier')
+            or resource.get('VpcId')
             or resource.get('VpcEndpointId')
             or resource.get('ImageId')
             or resource.get('FileSystemId')
@@ -1596,6 +1598,8 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
             or resource.get('AllocationId')
             or resource.get('GroupId')
             or resource.get('NatGatewayId')
+            or resource.get('CapacityReservationId')
+            or resource.get('HostId')
             or ''
         )
     return name
@@ -2323,6 +2327,7 @@ def extract_resource_id(resource: Dict[str, Any], config: Dict[str, Any]) -> str
             'nodegroupArn',            # eks-nodegroup
             'computeEnvironmentArn',   # batch-compute
             'EnvironmentArn',          # elasticbeanstalk-environment
+            'CapacityReservationArn',  # ec2-capacity-reservation
             'ResourceId',
         ]
         for id_field in arn_like_fields:
@@ -2354,6 +2359,11 @@ def extract_resource_id(resource: Dict[str, Any], config: Dict[str, Any]) -> str
             return f"arn:aws:kendra:{region}::index/{resource['Id']}"
         if resource.get('DirectoryId'):  # directory service
             return f"arn:aws:ds:{region}::directory/{resource['DirectoryId']}"
+        if resource.get('HostId') and 'HostProperties' in resource:  # ec2-host (Dedicated Host)
+            return f"arn:aws:ec2:{region}::dedicated-host/{resource['HostId']}"
+        # Redshift clusters (snapshots carry ClusterIdentifier too, but no ClusterStatus)
+        if resource.get('ClusterIdentifier') and 'ClusterStatus' in resource and 'NodeType' in resource:
+            return f"arn:aws:redshift:{region}::cluster:{resource['ClusterIdentifier']}"
     
     # Final fallback - generate a unique ID from available data
     resource_name = resource.get('name', '') or resource.get('Name', '') or 'unknown'
@@ -2466,11 +2476,35 @@ RESOURCE_FIELD_PATHS: Dict[str, Dict[str, List[str]]] = {
     'aws.workspaces': {'userName': ['UserName'],
                        'operatingSystem': ['WorkspaceProperties.OperatingSystemName'],
                        'protocol': ['WorkspaceProperties.Protocols[]'], 'bundleId': ['BundleId'],
-                       'directoryId': ['DirectoryId']},
+                       'directoryId': ['DirectoryId'], 'state': ['State'],
+                       'runningMode': ['WorkspaceProperties.RunningMode'],
+                       'computeType': ['WorkspaceProperties.ComputeTypeName'],
+                       'rootVolumeSizeGib': ['WorkspaceProperties.RootVolumeSizeGib'],
+                       'userVolumeSizeGib': ['WorkspaceProperties.UserVolumeSizeGib'],
+                       'lastUserConnection': ['c7n:ConnectionStatus.LastKnownUserConnectionTimestamp']},
+    'aws.ec2-capacity-reservation': {
+        'instanceType': ['InstanceType'], 'platform': ['InstancePlatform'],
+        'availabilityZone': ['AvailabilityZone'], 'tenancy': ['Tenancy'],
+        'totalInstanceCount': ['TotalInstanceCount'], 'availableInstanceCount': ['AvailableInstanceCount'],
+        'instanceMatchCriteria': ['InstanceMatchCriteria'], 'endDateType': ['EndDateType'],
+        'endDate': ['EndDate'], 'commitmentEndDate': ['CommitmentInfo.CommitmentEndDate'],
+        'committedInstanceCount': ['CommitmentInfo.CommittedInstanceCount'],
+        'capacityReservationFleetId': ['CapacityReservationFleetId'],
+        'unusedReservationBillingOwnerId': ['UnusedReservationBillingOwnerId']},
+    'aws.ec2-host': {'instanceType': ['HostProperties.InstanceType'],
+                     'instanceFamily': ['HostProperties.InstanceFamily'],
+                     'availabilityZone': ['AvailabilityZone'], 'allocationTime': ['AllocationTime'],
+                     'hostReservationId': ['HostReservationId'],
+                     'hostResourceGroupMember': ['MemberOfServiceLinkedResourceGroup']},
+    'aws.redshift': {'nodeType': ['NodeType'], 'numberOfNodes': ['NumberOfNodes'],
+                     'clusterVersion': ['ClusterVersion'], 'multiAZ': ['MultiAZ']},
     'aws.glue-job': {'glueVersion': ['GlueVersion'], 'jobCommand': ['Command.Name'],
                      'pythonVersion': ['Command.PythonVersion']},
     'aws.emr': {'releaseLabel': ['ReleaseLabel'], 'runningAmiVersion': ['RunningAmiVersion'],
-                'clusterName': ['Name']},
+                'clusterName': ['Name'], 'state': ['Status.State'],
+                'applications': ['Applications[].Name'],
+                'terminationProtected': ['TerminationProtected'],
+                'normalizedInstanceHours': ['NormalizedInstanceHours']},
     'aws.kafka': {'clusterName': ['ClusterName'],
                   'kafkaVersion': ['Provisioned.CurrentBrokerSoftwareInfo.KafkaVersion']},
     'aws.dms-instance': {'engineVersion': ['EngineVersion'], 'instanceClass': ['ReplicationInstanceClass'],

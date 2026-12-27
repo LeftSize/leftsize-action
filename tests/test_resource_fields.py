@@ -551,3 +551,54 @@ class TestAzureMetricValues:
     def test_other_metric_is_ignored(self):
         r = {"c7n:metrics": {"CapacityUnitsX, average": {"measurement": [5.0]}}}
         assert run._azure_metric_values(r, "CapacityUnits") == []
+
+
+class TestUnusedCapacityFields:
+    """Template fields for the batch 3 rules (#37)."""
+
+    def test_capacity_reservation_fields(self):
+        r = {'InstanceType': 'p5.48xlarge', 'InstancePlatform': 'Linux/UNIX', 'AvailabilityZone': 'us-east-1a',
+             'Tenancy': 'default', 'TotalInstanceCount': 4, 'AvailableInstanceCount': 4,
+             'InstanceMatchCriteria': 'targeted', 'EndDateType': 'unlimited',
+             'CommitmentInfo': {'CommittedInstanceCount': 2, 'CommitmentEndDate': '2027-03-01T00:00:00Z'},
+             'UnusedReservationBillingOwnerId': '210987654321'}
+        assert extract_resource_fields(r, 'aws.ec2-capacity-reservation') == {
+            'instanceType': 'p5.48xlarge', 'platform': 'Linux/UNIX', 'availabilityZone': 'us-east-1a',
+            'tenancy': 'default', 'totalInstanceCount': 4, 'availableInstanceCount': 4,
+            'instanceMatchCriteria': 'targeted', 'endDateType': 'unlimited',
+            'commitmentEndDate': '2027-03-01T00:00:00Z', 'committedInstanceCount': 2,
+            'unusedReservationBillingOwnerId': '210987654321'}
+
+    def test_dedicated_host_fields(self):
+        r = {'HostProperties': {'InstanceType': 'mac2.metal', 'InstanceFamily': 'mac2'}, 'AvailabilityZone': 'us-east-1b',
+             'AllocationTime': '2026-11-01T10:00:00+00:00', 'HostReservationId': 'hr-1',
+             'MemberOfServiceLinkedResourceGroup': False}
+        assert extract_resource_fields(r, 'aws.ec2-host') == {
+            'instanceType': 'mac2.metal', 'instanceFamily': 'mac2', 'availabilityZone': 'us-east-1b',
+            'allocationTime': '2026-11-01T10:00:00+00:00', 'hostReservationId': 'hr-1',
+            'hostResourceGroupMember': False}
+
+    def test_redshift_fields(self):
+        r = {'NodeType': 'ra3.xlplus', 'NumberOfNodes': 2, 'ClusterVersion': '1.0', 'MultiAZ': 'Disabled'}
+        assert extract_resource_fields(r, 'aws.redshift') == {
+            'nodeType': 'ra3.xlplus', 'numberOfNodes': 2, 'clusterVersion': '1.0', 'multiAZ': 'Disabled'}
+
+    def test_emr_fields(self):
+        r = {'Name': 'etl', 'ReleaseLabel': 'emr-7.5.0', 'Status': {'State': 'WAITING'},
+             'Applications': [{'Name': 'Hadoop'}, {'Name': 'Spark'}], 'TerminationProtected': True,
+             'NormalizedInstanceHours': 1344}
+        assert extract_resource_fields(r, 'aws.emr') == {
+            'releaseLabel': 'emr-7.5.0', 'clusterName': 'etl', 'state': 'WAITING', 'applications': 'Hadoop, Spark',
+            'terminationProtected': True, 'normalizedInstanceHours': 1344}
+
+    def test_workspace_running_mode_and_last_connection(self):
+        r = {'UserName': 'jdoe', 'State': 'STOPPED',
+             'WorkspaceProperties': {'RunningMode': 'AUTO_STOP', 'ComputeTypeName': 'STANDARD',
+                                     'RootVolumeSizeGib': 80, 'UserVolumeSizeGib': 50},
+             'c7n:ConnectionStatus': {'LastKnownUserConnectionTimestamp': '2026-10-01T08:00:00+00:00'}}
+        fields = extract_resource_fields(r, 'aws.workspaces')
+        assert fields['runningMode'] == 'AUTO_STOP'
+        assert fields['computeType'] == 'STANDARD'
+        assert fields['state'] == 'STOPPED'
+        assert fields['rootVolumeSizeGib'] == 80 and fields['userVolumeSizeGib'] == 50
+        assert fields['lastUserConnection'] == '2026-10-01T08:00:00+00:00'

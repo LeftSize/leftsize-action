@@ -1506,3 +1506,227 @@ policies:
       category: cost-optimization
       severity: low
       tier: free
+
+  # --- Unused and idle capacity (PointFive batch 3, LeftSize/leftsize-action#37) ---
+
+  - name: leftsize-unused-ec2-capacity-reservation
+    description: |
+      Find active On-Demand Capacity Reservations owned by this account that no instance
+      has used for 7 days: every reserved slot is free now (AvailableInstanceCount equals
+      TotalInstanceCount) and the CloudWatch UsedInstanceCount maximum over the last 7 days
+      is 0. The reservation is at least 7 days past its start date.
+
+      Unused reserved capacity is billed at the On-Demand rate of the instance type (Savings
+      Plans and regional Reserved Instances still apply to it). Capacity Blocks for ML (they
+      can't be cancelled or changed), interruptible reservations and reservations on
+      Outposts (prepaid capacity) are skipped. A reservation with a commitment can't be
+      cancelled or reduced below the committed count until the commitment ends.
+
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-pricing-billing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservation-cw-metrics.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-release.html
+    resource: aws.ec2-capacity-reservation
+    filters:
+      - type: value
+        key: State
+        value: active
+      # Shared reservations: only the owner can cancel them
+      - type: value
+        key: OwnerId
+        value: '{account_id}'
+      # Capacity Blocks for ML are prepaid and can't be cancelled or modified
+      - type: value
+        key: ReservationType
+        op: ne
+        value: capacity-block
+      - type: value
+        key: Interruptible
+        op: ne
+        value: true
+      - type: value
+        key: OutpostArn
+        value: absent
+      - type: value
+        key: TotalInstanceCount
+        op: greater-than
+        value: 0
+      # Every slot is free right now
+      - type: value
+        key: AvailableInstanceCount
+        op: eq
+        value_type: expr
+        value: TotalInstanceCount
+      - type: value
+        key: StartDate
+        value_type: age
+        op: greater-than
+        value: 7
+      # Maximum, not the latest sample: one instance at any time in the window means it was used.
+      # No missing-value: a reservation without data is not reported.
+      - type: metrics
+        name: UsedInstanceCount
+        namespace: AWS/EC2CapacityReservations
+        statistics: Maximum
+        days: 7
+        op: equal
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-unused-ec2-dedicated-host
+    description: |
+      Find Dedicated Hosts owned by this account that are allocated (state available), have
+      no instances on them and were allocated more than 7 days ago. A Dedicated Host is
+      billed per second for as long as it is allocated, whatever runs on it.
+
+      Mac hosts have a 24-hour minimum allocation before they can be released; the 7-day age
+      covers that. A host in the Mac scrubbing workflow is `pending` (not billed) and is not
+      reported. Hosts on Outposts are skipped. A host with a Dedicated Host Reservation
+      (hostReservationId) can't be released until the reservation ends: the fix there is to
+      place instances on it.
+
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/dedicated-hosts-billing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/dedicated-hosts-releasing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/mac-instance-stop.html
+    resource: aws.ec2-host
+    filters:
+      - type: value
+        key: State
+        value: available
+      # Shared hosts: only the owner can release them
+      - type: value
+        key: OwnerId
+        value: '{account_id}'
+      - type: value
+        key: OutpostArn
+        value: absent
+      - type: value
+        key: Instances
+        value: empty
+      # Longer than the 24-hour Mac minimum, and past the first days of a planned migration
+      - type: value
+        key: AllocationTime
+        value_type: age
+        op: greater-than
+        value: 7
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-redshift-cluster
+    description: |
+      Find available provisioned Redshift clusters older than 14 days with no database
+      connection in the last 14 days (CloudWatch DatabaseConnections maximum of 0).
+
+      On-demand node hours stop while a cluster is paused (managed storage stays billed);
+      reserved nodes are billed whether or not the cluster runs. A data sharing producer
+      can serve consumers without connections of its own, so check datashares first.
+      Paused clusters and Redshift Serverless are not covered.
+
+      Reference: https://docs.aws.amazon.com/redshift/latest/mgmt/metrics-listing.html
+      Reference: https://docs.aws.amazon.com/redshift/latest/mgmt/rs-mgmt-pause-resume-cluster.html
+    resource: aws.redshift
+    filters:
+      - type: value
+        key: ClusterStatus
+        value: available
+      - type: value
+        key: ClusterCreateTime
+        value_type: age
+        op: greater-than
+        value: 14
+      # Maximum, not the latest sample or the average: one connection in 14 days means used.
+      # No missing-value: a cluster without data (metrics not published) is not reported.
+      - type: metrics
+        name: DatabaseConnections
+        namespace: AWS/Redshift
+        statistics: Maximum
+        days: 14
+        op: equal
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-idle-emr-cluster
+    description: |
+      Find running or waiting EMR clusters older than 7 days that were idle for the whole
+      last 7 days: the CloudWatch IsIdle metric (1 when no YARN job or task runs, checked
+      every 5 minutes) has a minimum of 1 over the window.
+
+      EMR bills the EMR fee plus the EC2 instances per second while the cluster runs.
+      IsIdle only sees YARN work, so clusters running HBase, Presto or Trino (which serve
+      without YARN jobs) are skipped. Auto-termination policies can't be read by Cloud
+      Custodian; a cluster with one would have terminated itself after at most 7 days idle.
+
+      Reference: https://docs.aws.amazon.com/emr/latest/ManagementGuide/UsingEMR_ViewingMetrics.html
+      Reference: https://docs.aws.amazon.com/emr/latest/ManagementGuide/emr-auto-termination-policy.html
+    resource: aws.emr
+    filters:
+      - type: value
+        key: Status.State
+        op: in
+        value: [WAITING, RUNNING]
+      - type: value
+        key: Status.Timeline.CreationDateTime
+        value_type: age
+        op: greater-than
+        value: 7
+      - not:
+          - type: value
+            key: 'Applications[].Name'
+            op: intersect
+            value: [HBase, Presto, PrestoSQL, Trino]
+      # Minimum, not the latest sample: idle at every 5-minute check of the 7 days.
+      # No missing-value: a cluster without data (unreachable, metrics not published) is not reported.
+      - type: metrics
+        name: IsIdle
+        namespace: AWS/ElasticMapReduce
+        statistics: Minimum
+        days: 7
+        op: equal
+        value: 1
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-workspace
+    description: |
+      Find WorkSpaces (available or stopped) whose user last connected more than 30 days
+      ago (DescribeWorkspacesConnectionStatus LastKnownUserConnectionTimestamp).
+
+      AlwaysOn WorkSpaces are billed a fixed monthly fee; AutoStop WorkSpaces a lower
+      monthly fee for storage and infrastructure plus hours used, so an unused AutoStop
+      WorkSpace still costs its monthly fee. WorkSpaces that never had a connection are not
+      reported: the API has no creation date, so a new WorkSpace can't be told apart from
+      an abandoned one. A WorkSpace with a session open now (ConnectionState CONNECTED,
+      for example a kiosk that never disconnects) is not reported either.
+
+      Reference: https://docs.aws.amazon.com/workspaces/latest/api/API_WorkspaceConnectionStatus.html
+      Reference: https://docs.aws.amazon.com/workspaces/latest/adminguide/running-mode.html
+    resource: aws.workspaces
+    filters:
+      - type: value
+        key: State
+        op: in
+        value: [AVAILABLE, STOPPED]
+      - type: connection-status
+        key: LastKnownUserConnectionTimestamp
+        value_type: age
+        op: greater-than
+        value: 30
+      # A session open for weeks keeps an old LastKnownUserConnectionTimestamp; stopped
+      # WorkSpaces report UNKNOWN and stay in
+      - type: connection-status
+        key: ConnectionState
+        op: ne
+        value: CONNECTED
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
