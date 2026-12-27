@@ -326,12 +326,16 @@ class CapacityReservationMetrics(MetricsFilter):
 # A major version missing here (e.g. a future PostgreSQL 19) is treated as unsupported until
 # the table is reviewed: no finding rather than advice the API may refuse.
 AURORA_POSTGRESQL_AUTO_PAUSE = {13: 15, 14: 12, 15: 7, 16: 3, 17: 4, 18: 3}
-# Aurora MySQL 3.x (MySQL 8.0 compatible, "8.0.mysql_aurora.3.08.0"): 3.08.0 and higher.
-# Aurora MySQL 8.4 ("8.4.10"): the table lists 8.4.10 and higher.
-AURORA_MYSQL_3_AUTO_PAUSE = (3, 8, 0)
+# Aurora MySQL engine version strings (Aurora User Guide, "Checking Aurora MySQL version numbers"):
+# version 3 is "8.0.mysql_aurora.3.08.0" (3.08.0 and higher support 0 ACUs); version 8.4 is
+# "8.4.mysql_aurora.8.4.7" (the capacity table lists 8.4.10 and higher). Version 2 ("5.7...")
+# never does. Each family has its own pattern: comparing 8.4.7 as a tuple against 3.08.0 would
+# wrongly pass. A bare "8.4.10" is accepted too (the simplified number in the docs/console).
+# https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraMySQL.Updates.Versions.html
+AURORA_MYSQL_3_AUTO_PAUSE = 8  # minor version of Aurora MySQL 3.x
 AURORA_MYSQL_84_AUTO_PAUSE = 10
-_MYSQL_AURORA = re.compile(r'^\d+\.\d+\.mysql_aurora\.(\d+)\.(\d+)\.(\d+)$')
-_MYSQL_84 = re.compile(r'^8\.4\.(\d+)$')
+_MYSQL_3 = re.compile(r'^8\.0\.mysql_aurora\.3\.(\d+)\.\d+$')
+_MYSQL_84 = re.compile(r'^8\.4\.(?:mysql_aurora\.8\.4\.)?(\d+)$')
 _POSTGRESQL = re.compile(r'^(\d+)\.(\d+)(?:\.\d+)?$')
 
 
@@ -339,9 +343,9 @@ def supports_auto_pause(engine: Optional[str], version: Optional[str]) -> bool:
     """Whether an Aurora engine version accepts MinCapacity 0 (auto-pause)."""
     version = (version or '').strip()
     if engine == 'aurora-mysql':
-        m = _MYSQL_AURORA.match(version)
+        m = _MYSQL_3.match(version)
         if m:
-            return tuple(int(x) for x in m.groups()) >= AURORA_MYSQL_3_AUTO_PAUSE
+            return int(m.group(1)) >= AURORA_MYSQL_3_AUTO_PAUSE
         m = _MYSQL_84.match(version)
         return bool(m) and int(m.group(1)) >= AURORA_MYSQL_84_AUTO_PAUSE
     if engine == 'aurora-postgresql':

@@ -621,6 +621,13 @@ def serverless_members(aws: FakeAws, cluster: str = 'orders-dev', classes: Optio
     ('aurora-mysql', '8.4.9', False),
     ('aurora-mysql', '8.4.7', False),
     ('aurora-mysql', '8.4.12', True),
+    # The form the RDS API returns for 8.4: not to be compared as 3.x (8.4.7 > 3.08.0)
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.7', False),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.9', False),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.10', True),
+    ('aurora-mysql', '8.4.mysql_aurora.8.4.11', True),
+    ('aurora-mysql', '8.0.mysql_aurora.3.07.9', False),
+    ('aurora-mysql', '5.7.mysql_aurora.3.08.0', False),
     ('aurora-postgresql', '13.15', True),
     ('aurora-postgresql', '13.14', False),
     ('aurora-postgresql', '14.12', True),
