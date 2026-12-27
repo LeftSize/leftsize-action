@@ -21,13 +21,17 @@ that wrapper, see `custodian_command` in run.py).
   version that accepts a minimum capacity of 0 ACUs, whose DB instances are all
   db.serverless (one DescribeDBInstances listing per batch of clusters).
 - `idle-auto-stop-missing` filter (`aws.sagemaker-notebook`): notebook instances without a
-  lifecycle configuration, or whose OnStart script has no idle auto-stop.
+  lifecycle configuration, with one that no longer exists, or whose OnStart script has no
+  idle auto-stop.
 - `sole-volume-snapshot` filter (`aws.ebs-snapshot`): snapshots that are the only
   standard-tier snapshot of their volume (archiving them frees all their blocks).
 - `snapshot-not-shared` filter (`aws.ebs-snapshot`): snapshots without createVolumePermission
   grants (shared accounts lose access when a snapshot is archived).
+- `not-in-launch-template` filter (`aws.ebs-snapshot`): snapshots no launch template refers
+  to (default and latest version of every template; ec2:DescribeLaunchTemplateVersions).
 
-A failed API call in these filters raises: the rule fails for that Region (a scan problem)
+A failed API call in these filters raises (except a deleted lifecycle configuration, which
+counts as none): the rule fails for that Region (a scan problem)
 instead of reporting resources whose details couldn't be read.
 """
 
