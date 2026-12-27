@@ -1574,7 +1574,9 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
     # Fall back to the AWS resource identifier fields when no tag Name present
     if not name:
         name = (
-            resource.get('VpcId')
+            # before VpcId: a Redshift cluster carries a VpcId, and clusters in one VPC need different names
+            resource.get('ClusterIdentifier')
+            or resource.get('VpcId')
             or resource.get('VpcEndpointId')
             or resource.get('ImageId')
             or resource.get('FileSystemId')
@@ -1598,7 +1600,6 @@ def resource_display_name(resource: Dict[str, Any]) -> str:
             or resource.get('NatGatewayId')
             or resource.get('CapacityReservationId')
             or resource.get('HostId')
-            or resource.get('ClusterIdentifier')
             or ''
         )
     return name

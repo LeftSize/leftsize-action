@@ -272,6 +272,9 @@ class TestUnusedCapacityResources:
         ({'CapacityReservationId': 'cr-0abc'}, 'cr-0abc'),
         ({'HostId': 'h-0abc'}, 'h-0abc'),
         ({'ClusterIdentifier': 'analytics'}, 'analytics'),
+        # a Redshift cluster carries a VpcId: the cluster name wins over the VPC it sits in
+        ({'ClusterIdentifier': 'analytics', 'VpcId': 'vpc-1'}, 'analytics'),
+        ({'ClusterIdentifier': 'analytics', 'VpcId': 'vpc-1', 'Tags': [{'Key': 'Name', 'Value': 'bi'}]}, 'bi'),
         ({'HostId': 'h-0abc', 'Tags': [{'Key': 'Name', 'Value': 'mac-builders'}]}, 'mac-builders'),
     ])
     def test_display_names(self, resource, name):
