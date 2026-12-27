@@ -47,7 +47,9 @@ def fake_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 ENVIRONMENT_RULES = {'leftsize-vm-scheduled-shutdown-missing', 'leftsize-sql-business-critical-nonprod',
-                     'leftsize-aks-dev-clusters-always-running'}
+                     'leftsize-aks-dev-clusters-always-running', 'leftsize-apim-premium-tier-nonprod',
+                     'leftsize-servicebus-premium-nonprod', 'leftsize-postgresql-flexible-ha-nonprod',
+                     'leftsize-cosmos-multi-region-nonprod', 'leftsize-search-replicas-partitions-nonprod'}
 
 
 @pytest.fixture(autouse=True)
@@ -113,6 +115,33 @@ def aks(*pools: Dict[str, Any], power: str = 'Running', **tags: str) -> Dict[str
     return {'properties': {'powerState': {'code': power}, 'agentPoolProfiles': list(pools)}, 'tags': tags}
 
 
+def apim(sku: str, capacity: int = 1, **extra: Any) -> Dict[str, Any]:
+    return dict({'sku': {'name': sku, 'capacity': capacity}, 'properties': {'provisioningState': 'Succeeded'}}, **extra)
+
+
+def servicebus(sku: str, capacity: Optional[int] = None, **extra: Any) -> Dict[str, Any]:
+    return dict({'sku': {'name': sku, 'tier': sku, **({'capacity': capacity} if capacity else {})},
+                 'properties': {'status': 'Active'}}, **extra)
+
+
+def pgflex(mode: Optional[str], state: str = 'Ready', **extra: Any) -> Dict[str, Any]:
+    props: Dict[str, Any] = {'state': state}
+    if mode is not None:
+        props['highAvailability'] = {'mode': mode, 'state': 'Healthy' if mode != 'Disabled' else 'NotEnabled'}
+    return dict({'sku': {'name': 'Standard_D2ds_v5', 'tier': 'GeneralPurpose'}, 'properties': props}, **extra)
+
+
+def cosmos(*regions: str, **extra: Any) -> Dict[str, Any]:
+    locations = [{'locationName': r, 'failoverPriority': i} for i, r in enumerate(regions)]
+    return dict({'kind': 'GlobalDocumentDB', 'properties': {'locations': locations}}, **extra)
+
+
+def search(sku: str, replicas: int = 1, partitions: int = 1, **extra: Any) -> Dict[str, Any]:
+    return dict({'sku': {'name': sku}, 'properties': {'replicaCount': replicas, 'partitionCount': partitions}}, **extra)
+
+
+DEV = {'tags': {'Environment': 'Dev'}}
+PROD = {'tags': {'Environment': 'Production'}}
 IDLE_CPU = {'Percentage CPU': [1.0, 2.0, 1.5]}
 NAT = {'id': '/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/natGateways/n'}
 
@@ -337,6 +366,58 @@ CASES: Dict[str, List[Tuple[str, Dict[str, Any], bool]]] = {
    ('running, Environment=Dev', aks({'count': 1}, Environment='Dev'), True),
    ('running, prod', aks({'count': 1}, env='prod'), False),
    ('stopped dev', aks({'count': 1}, power='Stopped', env='dev'), False),
+ ],
+ 'leftsize-apim-premium-tier-nonprod': [
+   ('Premium, dev', apim('Premium', **DEV), True),
+   ('Standard, dev', apim('Standard', **DEV), True),
+   ('Standard v2, dev', apim('StandardV2', **DEV), True),
+   ('Premium v2, dev', apim('PremiumV2', **DEV), True),
+   ('Premium, 2 units, test resource group', dict(apim('Premium', 2), id='/subscriptions/s/resourceGroups/shop-test/providers/Microsoft.ApiManagement/service/r1'), True),
+   ('Premium, production', apim('Premium', **PROD), False),
+   ('Premium, no environment evidence', apim('Premium'), False),
+   ('Developer, dev', apim('Developer', **DEV), False),
+   ('Basic, dev', apim('Basic', **DEV), False),
+   ('Basic v2, dev', apim('BasicV2', **DEV), False),
+   ('Consumption, dev', apim('Consumption', 0, **DEV), False),
+ ],
+ 'leftsize-servicebus-premium-nonprod': [
+   ('Premium 1 MU, dev', servicebus('Premium', 1, **DEV), True),
+   ('Premium 4 MU, staging name', dict(servicebus('Premium', 4), name='orders-staging-sb'), True),
+   ('Premium, production', servicebus('Premium', 1, **PROD), False),
+   ('Premium, prod name wins over dev tag', dict(servicebus('Premium', 1, **DEV), name='orders-prod-sb'), False),
+   ('Standard, dev', servicebus('Standard', **DEV), False),
+   ('Basic, dev', servicebus('Basic', **DEV), False),
+ ],
+ 'leftsize-postgresql-flexible-ha-nonprod': [
+   ('zone-redundant HA, dev', pgflex('ZoneRedundant', **DEV), True),
+   ('same-zone HA, dev', pgflex('SameZone', **DEV), True),
+   ('zone-redundant HA, starting, dev', pgflex('ZoneRedundant', state='Starting', **DEV), True),
+   ('zone-redundant HA, production', pgflex('ZoneRedundant', **PROD), False),
+   ('HA disabled, dev', pgflex('Disabled', **DEV), False),
+   ('no highAvailability block, dev', pgflex(None, **DEV), False),
+   ('zone-redundant HA, stopped, dev', pgflex('ZoneRedundant', state='Stopped', **DEV), False),
+ ],
+ 'leftsize-cosmos-multi-region-nonprod': [
+   # Threshold: more than 1 region (op gt 1): 1 is the boundary, 2 the first match
+   ('2 regions, dev', cosmos('West Europe', 'North Europe', **DEV), True),
+   ('3 regions, dev', cosmos('West Europe', 'North Europe', 'East US', **DEV), True),
+   ('1 region (boundary), dev', cosmos('West Europe', **DEV), False),
+   ('no locations returned, dev', dict(cosmos(**DEV), properties={}), False),
+   ('2 regions, production', cosmos('West Europe', 'North Europe', **PROD), False),
+ ],
+ 'leftsize-search-replicas-partitions-nonprod': [
+   # Thresholds: replicas > 1 or partitions > 1; 1 x 1 is the boundary
+   ('S1 2 replicas x 1 partition, dev', search('standard', 2, 1, **DEV), True),
+   ('S1 1 replica x 2 partitions, dev', search('standard', 1, 2, **DEV), True),
+   ('Basic 3 replicas, dev', search('basic', 3, 1, **DEV), True),
+   ('L1 2 x 2, dev', search('storage_optimized_l1', 2, 2, **DEV), True),
+   ('S2 2 replicas, dev', search('standard2', 2, 1, **DEV), True),
+   ('S3 1 x 2, dev', search('standard3', 1, 2, **DEV), True),
+   ('L2 2 replicas, dev', search('storage_optimized_l2', 2, 1, **DEV), True),
+   ('S1 1 x 1 (boundary), dev', search('standard', 1, 1, **DEV), False),
+   ('S2 2 replicas, production', search('standard2', 2, 1, **PROD), False),
+   ('free, dev', search('free', 1, 1, **DEV), False),
+   ('serverless, dev', search('serverless', 2, 1, **DEV), False),
  ],
 }
 
