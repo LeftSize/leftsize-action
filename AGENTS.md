@@ -400,6 +400,8 @@ boto3==1.34.x             # AWS SDK
 
 ### Unit Tests
 
+CI (`.github/workflows/ci.yml`, on pull requests and pushes to main) installs `requirements-dev.txt`, validates every `policies/*.yml` with `python leftsize_custodian.py validate` and runs `python -m pytest -q`. Tests must be hermetic: `tests/conftest.py` makes any real Azure session fail the test and resets run.py's lookup globals per test, so pass a fake Resource Graph client (or monkeypatch `c7n_azure.session.Session`) instead of relying on `az login`.
+
 ```bash
 # Run tests
 pytest tests/
