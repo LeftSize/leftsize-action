@@ -4,6 +4,7 @@ Regression guard for issue #10 on playground-flux-prod: VPC findings showed
 'unknown' as the affected resource because VpcId had no ARN-builder case.
 """
 import pytest
+import run as run_module
 from run import extract_resource_id
 
 
@@ -280,3 +281,43 @@ class TestUnusedCapacityResources:
     def test_display_names(self, resource, name):
         from run import resource_display_name
         assert resource_display_name(resource) == name
+
+
+class TestConfigurationRuleResources:
+    """Batch 4 (#38): every resource type gets a real ARN with its account, never aws:/unknown."""
+
+    CFG = {'cloud_provider': 'aws', 'targets': {'aws': {'regions': ['eu-west-1']}}}
+
+    def test_aurora_cluster_uses_its_arn(self):
+        arn = 'arn:aws:rds:eu-west-1:123456789012:cluster:orders-dev'
+        r = {'DBClusterIdentifier': 'orders-dev', 'DBClusterArn': arn, 'Engine': 'aurora-postgresql',
+             'VpcSecurityGroups': [{'VpcSecurityGroupId': 'sg-1'}], 'DBSubnetGroup': 'default',
+             'ServerlessV2ScalingConfiguration': {'MinCapacity': 0.5, 'MaxCapacity': 8}}
+        assert extract_resource_id(r, self.CFG) == arn
+
+    def test_sagemaker_notebook_keeps_the_name_case_and_account(self):
+        r = {'NotebookInstanceName': 'DataScience-1', 'NotebookInstanceStatus': 'InService',
+             'NotebookInstanceArn': 'arn:aws:sagemaker:eu-west-1:123456789012:notebook-instance/datascience-1',
+             'InstanceType': 'ml.m5.xlarge', 'SubnetId': 'subnet-1', 'NetworkInterfaceId': 'eni-1',
+             'SecurityGroups': ['sg-1'], 'Region': 'eu-west-1'}
+        assert extract_resource_id(r, self.CFG) == \
+            'arn:aws:sagemaker:eu-west-1:123456789012:notebook-instance/DataScience-1'
+
+    def test_sagemaker_notebook_without_arn(self):
+        r = {'NotebookInstanceName': 'nb', 'NotebookInstanceStatus': 'InService'}
+        assert extract_resource_id(r, self.CFG) == 'arn:aws:sagemaker:eu-west-1::notebook-instance/nb'
+
+    def test_ebs_snapshot(self):
+        r = {'SnapshotId': 'snap-0abc', 'VolumeId': 'vol-0abc', 'Progress': '100%', 'StorageTier': 'standard'}
+        assert extract_resource_id(r, self.CFG) == 'arn:aws:ec2:eu-west-1::snapshot/snap-0abc'
+
+    def test_batch_compute_environment_uses_its_arn(self):
+        arn = 'arn:aws:batch:eu-west-1:123456789012:compute-environment/nightly'
+        r = {'computeEnvironmentName': 'nightly', 'computeEnvironmentArn': arn, 'type': 'MANAGED',
+             'computeResources': {'type': 'EC2', 'minvCpus': 4, 'subnets': ['subnet-1']}}
+        assert extract_resource_id(r, self.CFG) == arn
+
+    def test_display_names(self):
+        assert run_module.resource_display_name({'NotebookInstanceName': 'DataScience-1'}) == 'DataScience-1'
+        assert run_module.resource_display_name({'computeEnvironmentName': 'nightly', 'tags': {}}) == 'nightly'
+

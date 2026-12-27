@@ -1726,6 +1726,188 @@ policies:
         key: ConnectionState
         op: ne
         value: CONNECTED
+
+  # --- Configuration that keeps capacity running (PointFive batch 4, LeftSize/leftsize-action#38) ---
+
+  - name: leftsize-aurora-serverless-v2-no-auto-pause
+    description: |
+      Find non-production Aurora Serverless v2 clusters with a minimum capacity above 0 ACUs
+      on an engine version that supports auto-pause (minimum 0 ACUs). Every Aurora
+      Serverless v2 instance is billed at least its minimum capacity around the clock, even
+      with no connections; with a minimum of 0 an idle instance pauses and its instance
+      charge stops (storage stays billed). Resuming takes about 15 seconds (30 or more after
+      a pause of over 24 hours).
+
+      Only clusters whose DB instances are all Aurora Serverless v2 (db.serverless) are
+      reported: in a cluster with a provisioned instance the writer never pauses.
+      Engine versions with auto-pause (Aurora User Guide capacity table, checked
+      2026-12-27): Aurora MySQL 3.08.0 and higher, Aurora MySQL 8.4.10 and higher,
+      Aurora PostgreSQL 13.15, 14.12, 15.7, 16.3, 17.4, 18.3 and higher. Instances still
+      don't pause with RDS Proxy, a zero-ETL integration, logical/binlog replication, in
+      an Aurora global database, or with open connections; the templates name these.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
+
+      Reference: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2-auto-pause.html
+      Reference: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html#aurora-serverless-v2.how-it-works.capacity
+    resource: aws.rds-cluster
+    filters:
+      - type: value
+        key: Engine
+        op: in
+        value: [aurora-mysql, aurora-postgresql]
+      # Aurora Serverless v2 runs in provisioned engine mode (v1 is "serverless")
+      - type: value
+        key: EngineMode
+        value: provisioned
+      - type: value
+        key: Status
+        value: available
+      - type: value
+        key: ServerlessV2ScalingConfiguration.MinCapacity
+        op: greater-than
+        value: 0
+      # Engine version supports 0 ACUs and every DB instance is db.serverless
+      - type: serverless-v2-auto-pause
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-sagemaker-notebook-no-auto-stop
+    description: |
+      Find SageMaker notebook instances that are running (InService), were created more
+      than 7 days ago and have no idle auto-stop: no lifecycle configuration, or an OnStart
+      script without an idle check (it mentions none of autostop, auto-stop, idle or
+      stop-notebook-instance). A notebook instance is billed per hour while InService,
+      whether or not anyone uses it.
+
+      Only the OnStart script counts: an auto-stop cron set up in OnCreate is gone after
+      the first restart. A script that can't be decoded counts as having an idle check
+      (not reported). AWS's sample auto-stop-idle lifecycle configuration stops the
+      notebook after an hour without kernel activity.
+
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/notebook-lifecycle-config.html
+      Reference: https://github.com/aws-samples/amazon-sagemaker-notebook-instance-lifecycle-config-samples/tree/master/scripts/auto-stop-idle
+    resource: aws.sagemaker-notebook
+    filters:
+      - type: value
+        key: NotebookInstanceStatus
+        value: InService
+      - type: value
+        key: CreationTime
+        value_type: age
+        op: greater-than
+        value: 7
+      - type: idle-auto-stop-missing
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-ebs-snapshot-archive-candidate
+    description: |
+      Find standard-tier EBS snapshots older than 90 days that are the only snapshot of a
+      volume that still exists, at least 50 GiB, owned by this account and not used by an
+      AMI, launch template or launch configuration, not managed by AWS Backup or Data
+      Lifecycle Manager, and not shared with other accounts.
+
+      Archiving converts a snapshot to a full snapshot at $0.0125 per GB-month instead of
+      $0.05 (us-east-1). For the only snapshot of a volume the full size equals its
+      standard-tier size, so archiving cuts its storage cost by 75%. Archiving one of
+      several incremental snapshots of a volume can cost more than it saves (the full copy
+      is billed while shared blocks stay in the standard tier), so those are not reported.
+      Archived snapshots have a 90-day minimum, take up to 72 hours to restore and can't be
+      used to create a volume until restored. Snapshots of deleted volumes are covered by
+      leftsize-orphaned-ebs-snapshots. Locked snapshots can be archived and are not excluded.
+
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-archive-considerations.html
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/archiving-guidelines.html
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-archive-pricing.html
+    resource: aws.ebs-snapshot
+    filters:
+      - type: value
+        key: State
+        value: completed
+      # Snapshots without a StorageTier field predate archiving and are standard
+      - type: value
+        key: StorageTier
+        op: not-in
+        value: [archive]
+      - type: value
+        key: StartTime
+        value_type: age
+        op: greater-than
+        value: 90
+      # Noise floor: archiving saves $0.0375 per GB-month, under $1.88/month below 50 GiB
+      - type: value
+        key: VolumeSize
+        op: gte
+        value: 50
+      - type: value
+        key: OwnerId
+        value: '{account_id}'
+      # AWS Backup moves its own snapshots to cold storage; DLM has its own archive rules
+      - not:
+          - type: value
+            key: Description
+            op: glob
+            value: 'This snapshot is created by the AWS Backup service*'
+      - type: value
+        key: 'tag:aws:backup:source-resource'
+        value: absent
+      - type: value
+        key: 'tag:aws:dlm:lifecycle-policy-id'
+        value: absent
+      # AMI snapshots can only be archived once every AMI using them is disabled
+      - type: unused
+        value: true
+      # The source volume still exists (snapshots of deleted volumes: orphaned rule)
+      - type: volume
+        key: VolumeId
+        value: present
+      # No other standard-tier snapshot of the volume: archiving frees all its blocks
+      - type: sole-volume-snapshot
+      # Accounts the snapshot is shared with lose access when it is archived. Not c7n's
+      # cross-account filter: inside `not` a failed attribute read would count as unshared
+      - type: snapshot-not-shared
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-batch-compute-min-vcpus
+    description: |
+      Find managed AWS Batch compute environments on EC2 or Spot with a minimum vCPU count
+      above 0. Batch keeps instances for minvCpus running even with no jobs in the queue,
+      and also while the compute environment is DISABLED; with a minimum of 0 it scales to
+      zero instances when idle. New jobs then wait for an instance to start (a few minutes).
+
+      Fargate compute environments have no minvCpus and are not reported.
+
+      Reference: https://docs.aws.amazon.com/batch/latest/APIReference/API_ComputeResource.html
+      Reference: https://docs.aws.amazon.com/batch/latest/APIReference/API_UpdateComputeEnvironment.html
+    resource: aws.batch-compute
+    filters:
+      - type: value
+        key: type
+        value: MANAGED
+      - type: value
+        key: status
+        value: VALID
+      - type: value
+        key: computeResources.type
+        op: in
+        value: [EC2, SPOT]
+      - type: value
+        key: computeResources.minvCpus
+        op: greater-than
+        value: 0
     metadata:
       category: cost-optimization
       severity: medium
