@@ -32,6 +32,11 @@ class TestExtractResourceFields:
             "osDiskName": "vm1-os", "osDiskId": "/subscriptions/s/disks/vm1-os", "osDiskSize": 128,
             "osDiskSku": "Standard_LRS"}
 
+    def test_azure_cognitive_service_fields_and_account_aliases(self):
+        r = {"kind": "OpenAI", "sku": {"name": "S0"}}
+        assert extract_resource_fields(r, "azure.cognitiveservice") == {
+            "kind": "OpenAI", "skuName": "S0", "accountKind": "OpenAI", "accountSku": "S0"}
+
     def test_azure_app_insights_query_api_keys(self):
         r = {"properties": {"Application_Type": "web"},
              "c7n:query-api-keys": [{"name": "dashboard", "createdDate": "x"}, {"name": "grafana", "createdDate": "y"}]}
