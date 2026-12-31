@@ -1821,7 +1821,7 @@ policies:
       not used by an AMI, a launch template (default or latest version) or an Auto Scaling
       launch configuration, not managed by AWS Backup or Data Lifecycle Manager, not shared
       with other accounts and not a temporarily restored archive. The volume must not have
-      been created from a snapshot, and no volume may have been created from the snapshot.
+      been created from a snapshot, and no existing volume may have been created from the snapshot.
 
       Archiving converts a snapshot to a full snapshot at $0.0125 per GB-month instead of
       $0.05 (us-east-1). For the first and only snapshot of a volume that was not created
@@ -1830,7 +1830,9 @@ policies:
       more than it saves (the full copy is billed while shared blocks stay in the standard
       tier). That holds for several snapshots of one volume, for the first snapshot of a
       volume created from a snapshot (of the same owner and encryption key) and for a
-      snapshot a volume was created from. Those are not reported.
+      snapshot an existing volume was created from. Those are not reported. Limitation:
+      DescribeVolumes only lists existing volumes, so snapshots of a since-deleted restored
+      volume may still share blocks with the candidate; that case is not detected.
       Fast snapshot restore, if enabled, is switched off by archiving.
       Archived snapshots have a 90-day minimum, take up to 72 hours to restore and can't be
       used to create a volume until restored. Snapshots of deleted volumes are covered by

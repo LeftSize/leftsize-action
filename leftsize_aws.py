@@ -24,7 +24,11 @@ that wrapper, see `custodian_command` in run.py).
   lifecycle configuration, with one that no longer exists, or whose OnStart script has no
   idle auto-stop.
 - `sole-volume-snapshot` filter (`aws.ebs-snapshot`): snapshots that are the only
-  standard-tier snapshot of their volume (archiving them frees all their blocks).
+  standard-tier snapshot of their volume. Archiving frees all their blocks only together
+  with the stock `volume` filter (SnapshotId empty: volume not created from a snapshot) and
+  `no-volumes-from-snapshot`.
+- `no-volumes-from-snapshot` filter (`aws.ebs-snapshot`): snapshots no existing volume was
+  created from (ec2:DescribeVolumes; a deleted volume is not visible).
 - `snapshot-not-shared` filter (`aws.ebs-snapshot`): snapshots without createVolumePermission
   grants (shared accounts lose access when a snapshot is archived).
 - `not-in-launch-template` filter (`aws.ebs-snapshot`): snapshots no launch template refers
