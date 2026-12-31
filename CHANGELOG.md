@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **AWS:** `leftsize-ebs-snapshot-archive-candidate` no longer reports snapshots that become more expensive when archived (LeftSize/leftsize-action#55). A snapshot is skipped when its volume was created from a snapshot (its first snapshot is incremental on the source) or when any volume in the Region was created from it. New filter `no-volumes-from-snapshot` (`ec2:DescribeVolumes`, covered by `ReadOnlyAccess`). The description now says archiving switches off fast snapshot restore.
+
 ## [1.0.41] - 2026-12-27
 
 ### Added

@@ -519,7 +519,9 @@ class SoleVolumeSnapshotFilter(Filter):
     Archiving converts a snapshot to a full snapshot; blocks a later or earlier snapshot of
     the same volume still references stay billed in the standard tier, so archiving one of
     several incremental snapshots can raise the bill. For the only snapshot of a volume the
-    full size equals its standard-tier size and archiving frees all of it. Archived
+    full size equals its standard-tier size and archiving frees all of it, unless the volume
+    was created from a snapshot (see the `volume` and `no-volumes-from-snapshot` filters in
+    the archive rule). Archived
     snapshots of the volume don't count (they are full and share no blocks). Copies
     (placeholder volume vol-ffffffff) are never matched.
     https://docs.aws.amazon.com/ebs/latest/userguide/archiving-guidelines.html
@@ -542,6 +544,40 @@ class SoleVolumeSnapshotFilter(Filter):
         client = local_session(self.manager.session_factory).client('ec2')
         counts = standard_snapshot_counts(client, sorted({r['VolumeId'] for r in candidates}))
         return [r for r in candidates if counts.get(r['VolumeId'], 0) == 1]
+
+
+@Snapshot.filter_registry.register('no-volumes-from-snapshot')
+class NoVolumesFromSnapshotFilter(Filter):
+    """Snapshots no EBS volume in the Region was created from.
+
+    A snapshot of a volume created from this snapshot is incremental on it, and the
+    other way round: archiving it bills its full size in the archive tier while the
+    blocks the later snapshots share stay in the standard tier, so the bill can go up.
+    https://docs.aws.amazon.com/ebs/latest/userguide/archiving-guidelines.html
+    A failed call raises.
+
+    :example:
+
+    .. code-block:: yaml
+
+        filters:
+          - type: no-volumes-from-snapshot
+    """
+
+    schema = type_schema('no-volumes-from-snapshot')
+    permissions = ('ec2:DescribeVolumes',)
+
+    def process(self, resources: List[Dict[str, Any]], event: Any = None) -> List[Dict[str, Any]]:
+        if not resources:
+            return []
+        client = local_session(self.manager.session_factory).client('ec2')
+        ids = sorted({r['SnapshotId'] for r in resources})
+        sources = set()
+        for i in range(0, len(ids), 200):
+            for page in client.get_paginator('describe_volumes').paginate(
+                    Filters=[{'Name': 'snapshot-id', 'Values': ids[i:i + 200]}]):
+                sources.update(v.get('SnapshotId') for v in page.get('Volumes', []))
+        return [r for r in resources if r['SnapshotId'] not in sources]
 
 
 @Snapshot.filter_registry.register('snapshot-not-shared')
