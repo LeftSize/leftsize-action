@@ -1820,13 +1820,20 @@ policies:
       volume that still exists, hold at least 50 GB of data, are owned by this account and
       not used by an AMI, a launch template (default or latest version) or an Auto Scaling
       launch configuration, not managed by AWS Backup or Data Lifecycle Manager, not shared
-      with other accounts and not a temporarily restored archive.
+      with other accounts and not a temporarily restored archive. The volume must not have
+      been created from a snapshot, and no existing volume may have been created from the snapshot.
 
       Archiving converts a snapshot to a full snapshot at $0.0125 per GB-month instead of
-      $0.05 (us-east-1). For the only snapshot of a volume the full size equals its
-      standard-tier size, so archiving cuts its storage cost by 75%. Archiving one of
-      several incremental snapshots of a volume can cost more than it saves (the full copy
-      is billed while shared blocks stay in the standard tier), so those are not reported.
+      $0.05 (us-east-1). For the first and only snapshot of a volume that was not created
+      from a snapshot the full size equals its standard-tier size, so archiving cuts its
+      storage cost by 75%. Archiving a snapshot that is incremental on another one can cost
+      more than it saves (the full copy is billed while shared blocks stay in the standard
+      tier). That holds for several snapshots of one volume, for the first snapshot of a
+      volume created from a snapshot (of the same owner and encryption key) and for a
+      snapshot an existing volume was created from. Those are not reported. Limitation:
+      DescribeVolumes only lists existing volumes, so snapshots of a since-deleted restored
+      volume may still share blocks with the candidate; that case is not detected.
+      Fast snapshot restore, if enabled, is switched off by archiving.
       Archived snapshots have a 90-day minimum, take up to 72 hours to restore and can't be
       used to create a volume until restored. Snapshots of deleted volumes are covered by
       leftsize-orphaned-ebs-snapshots. Locked snapshots can be archived and are not excluded.
@@ -1899,6 +1906,14 @@ policies:
         value: present
       # No other standard-tier snapshot of the volume: archiving frees all its blocks
       - type: sole-volume-snapshot
+      # ... but only when the snapshot is a full one. A volume created from a snapshot has
+      # an incremental first snapshot (it shares blocks with its source), so archiving it
+      # bills the full size while the shared blocks stay standard
+      - type: volume
+        key: SnapshotId
+        value: empty
+      # Same the other way round: a volume was created from this snapshot
+      - type: no-volumes-from-snapshot
       # Accounts the snapshot is shared with lose access when it is archived. Not c7n's
       # cross-account filter: inside `not` a failed attribute read would count as unshared
       - type: snapshot-not-shared

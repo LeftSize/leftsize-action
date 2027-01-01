@@ -552,6 +552,7 @@ class FakeAws:
         self.lifecycle_configs: Dict[str, Dict[str, Any]] = {}
         self.snapshots: List[Dict[str, Any]] = []
         self.grants: Dict[str, List[Dict[str, str]]] = {}
+        self.volumes: List[Dict[str, Any]] = []
         self.launch_template_versions: List[Dict[str, Any]] = []
         self.calls: List[Any] = []
         self.fail: Optional[str] = None
@@ -573,6 +574,10 @@ class FakeAws:
             yield {'LaunchTemplateVersions': self.launch_template_versions}
             return
         values = params['Filters'][0]['Values']
+        if self.paginator == 'describe_volumes':
+            assert params['Filters'][0]['Name'] == 'snapshot-id'
+            yield {'Volumes': [v for v in self.volumes if v.get('SnapshotId') in values]}
+            return
         if self.paginator == 'describe_db_instances':
             assert params['Filters'][0]['Name'] == 'db-cluster-id'
             yield {'DBInstances': [i for i in self.db_instances if i['DBClusterIdentifier'] in values]}
@@ -1033,7 +1038,7 @@ def ebs_snapshot(**extra: Any) -> Dict[str, Any]:
 @pytest.fixture
 def snapshot_world(monkeypatch: pytest.MonkeyPatch, fake_aws: FakeAws) -> Iterator[Dict[str, Any]]:
     """AMI/launch template snapshots, live volumes and the snapshot listing, all stubbed."""
-    world: Dict[str, Any] = {'used': set(), 'volumes': [{'VolumeId': 'vol-0abc'}], 'aws': fake_aws}
+    world: Dict[str, Any] = {'used': set(), 'volumes': [{'VolumeId': 'vol-0abc', 'SnapshotId': ''}], 'aws': fake_aws}
     monkeypatch.setattr(ebs.SnapshotUnusedFilter, '_pull_asg_snapshots', lambda self: set())
     monkeypatch.setattr(ebs.SnapshotUnusedFilter, '_pull_ami_snapshots', lambda self: world['used'])
     monkeypatch.setattr(ebs.EBS, 'resources', lambda self, *a, **k: world['volumes'])
@@ -1044,6 +1049,7 @@ def snapshot_world(monkeypatch: pytest.MonkeyPatch, fake_aws: FakeAws) -> Iterat
 
 def archive(world: Dict[str, Any], snap: Dict[str, Any], others: Optional[List[Dict[str, Any]]] = None) -> bool:
     world['aws'].snapshots = [snap] + (others or [])
+    world['aws'].volumes = [v for v in world['volumes'] if v.get('SnapshotId')]
     return run_b4('leftsize-ebs-snapshot-archive-candidate', snap)
 
 
@@ -1152,7 +1158,37 @@ def test_ebs_snapshot_shared_is_skipped(grants: List[Dict[str, str]], expected: 
     assert archive(snapshot_world, ebs_snapshot()) is expected
 
 
-@pytest.mark.parametrize('failing', ['describe_snapshots', 'attribute', 'describe_launch_template_versions'])
+def test_ebs_snapshot_of_a_volume_restored_from_a_snapshot_is_skipped(snapshot_world: Dict[str, Any]) -> None:
+    # The volume was created from snap-golden, so its first snapshot is incremental on it: archiving
+    # would bill the full size while the shared blocks stay standard (LeftSize/leftsize-action#55)
+    snapshot_world['volumes'] = [{'VolumeId': 'vol-0abc', 'SnapshotId': 'snap-golden'}]
+    assert archive(snapshot_world, ebs_snapshot()) is False
+    snapshot_world['volumes'] = [{'VolumeId': 'vol-0abc', 'SnapshotId': ''}]
+    assert archive(snapshot_world, ebs_snapshot()) is True
+
+
+def test_ebs_snapshot_a_volume_was_created_from_is_skipped(snapshot_world: Dict[str, Any]) -> None:
+    other = {'VolumeId': 'vol-other', 'SnapshotId': 'snap-0abc'}
+    snapshot_world['volumes'] = [{'VolumeId': 'vol-0abc', 'SnapshotId': ''}, other]
+    assert archive(snapshot_world, ebs_snapshot()) is False
+    # a volume made from another snapshot says nothing about this one
+    other['SnapshotId'] = 'snap-else'
+    assert archive(snapshot_world, ebs_snapshot()) is True
+
+
+def test_no_volumes_from_snapshot_reads_in_chunks_and_fails_loudly(fake_aws: FakeAws) -> None:
+    p = Policy(DOCS['leftsize-ebs-snapshot-archive-candidate'], Config.empty(region='eu-west-1'))
+    f = leftsize_aws.NoVolumesFromSnapshotFilter({'type': 'no-volumes-from-snapshot'}, p.resource_manager)
+    snaps = [{'SnapshotId': f'snap-{i}'} for i in range(450)]
+    fake_aws.volumes = [{'VolumeId': 'vol-x', 'SnapshotId': 'snap-449'}]
+    assert [r['SnapshotId'] for r in f.process(snaps)] == [f'snap-{i}' for i in range(449)]
+    assert [len(c[1]['Filters'][0]['Values']) for c in fake_aws.calls] == [200, 200, 50]
+    fake_aws.fail = 'describe_volumes'
+    with pytest.raises(RuntimeError):
+        f.process(snaps)
+
+
+@pytest.mark.parametrize('failing', ['describe_snapshots', 'attribute', 'describe_launch_template_versions', 'describe_volumes'])
 def test_ebs_snapshot_failed_reads_raise(failing: str, snapshot_world: Dict[str, Any]) -> None:
     snapshot_world['aws'].fail = failing
     with pytest.raises(RuntimeError):
